@@ -22,6 +22,7 @@ use splitvpn_core::rehearsal::{
     self, ActiveTrialInfo, ProposedRuleChange, RehearsalReport, RouteOutcome,
 };
 use splitvpn_core::rules;
+use splitvpn_core::scheduler::StutterSample;
 use splitvpn_core::state::{
     DataPathState, EnforcementState, HandshakeState, OverrideMode, ServiceState, TrayVisualState,
 };
@@ -37,12 +38,14 @@ pub enum DemoScenario {
     UnknownState,
     Rehearse,
     MultiExit,
+    Stutter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailTab {
     SelectedApp,
     Rehearse,
+    Stutter,
     Receipts,
     Profile,
     RouteCheck,
@@ -120,7 +123,7 @@ impl App {
         let discord = PathBuf::from(r"C:\Users\Owner\AppData\Local\Discord\app-1.0.9267\Discord.exe");
         let opera = PathBuf::from(r"C:\Users\Owner\AppData\Local\Programs\Opera GX\120.0.5543.204\opera.exe");
         let (enforcement, handshake, data_path, endpoint, last_error): (_, _, _, _, Option<String>) = match scenario {
-            DemoScenario::Protected | DemoScenario::Rehearse | DemoScenario::MultiExit => (
+            DemoScenario::Protected | DemoScenario::Rehearse | DemoScenario::MultiExit | DemoScenario::Stutter => (
                 EnforcementState::Capturing { active_apps: vec!["Discord.exe".into(), "opera.exe".into()] },
                 HandshakeState::Established { age_secs: 14, peer_endpoint: "185.159.157.2:51820".into() },
                 DataPathState::Verified {
@@ -196,6 +199,26 @@ impl App {
                 Vec::new()
             },
             protect_child_processes: scenario == DemoScenario::MultiExit,
+            voice_priority_apps: vec!["discord.exe".into()],
+            stutter_samples: if scenario == DemoScenario::Stutter {
+                (0..16u16)
+                    .map(|i| {
+                        let secs_ago = 15 - i;
+                        let burst = (6..=10).contains(&i);
+                        let rtt_gap = (11..=12).contains(&i);
+                        StutterSample {
+                            secs_ago,
+                            local_queue_delay_us: if burst { 1_450 } else { 220 + (i as u32 % 3) * 45 },
+                            peer_rtt_ms: if rtt_gap { None } else { Some(if burst { 34 } else { 28 + (i as u32 % 2) }) },
+                            voice_kbps: 72,
+                            bulk_kbps: if burst { 14_200 } else { 640 },
+                            voice_preempted_pkts: if burst { 48 } else { 0 },
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         });
         self.receipts = vec![
@@ -246,6 +269,9 @@ impl App {
                 self.rehearsal_change = Some(change);
             }
             self.active_tab = DetailTab::Rehearse;
+        }
+        if scenario == DemoScenario::Stutter {
+            self.active_tab = DetailTab::Stutter;
         }
         self.globe.focus_on(&GeoPoint { label: "Focus".into(), lat_deg: 36.0, lon_deg: 32.0 });
     }
@@ -826,7 +852,9 @@ impl eframe::App for App {
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
-                            self.globe.show(ui, pal, &routes, 210.0);
+                            if self.globe.show(ui, pal, &routes, 210.0).is_some() {
+                                self.active_tab = DetailTab::Stutter;
+                            }
                             ui.add_space(6.0);
                             ui.label(RichText::new("Active routes (keyboard table equivalent)").small().strong().color(pal.text_secondary));
                             if routes.is_empty() {
@@ -859,6 +887,7 @@ impl eframe::App for App {
                         for (tab, label) in [
                             (DetailTab::SelectedApp, "App rule"),
                             (DetailTab::Rehearse, "Rehearse rule"),
+                            (DetailTab::Stutter, "Stutter & voice"),
                             (DetailTab::Receipts, "Why direct? (Receipts)"),
                             (DetailTab::Profile, "WireGuard profile"),
                             (DetailTab::RouteCheck, "Check my routes"),
@@ -877,6 +906,7 @@ impl eframe::App for App {
                     match self.active_tab {
                         DetailTab::SelectedApp => self.show_selected_app_tab(ui, &st, pal),
                         DetailTab::Rehearse => self.show_rehearse_tab(ui, &st, pal),
+                        DetailTab::Stutter => self.show_stutter_tab(ui, &st, pal),
                         DetailTab::Receipts => self.show_receipts_tab(ui, pal),
                         DetailTab::Profile => self.show_profile_tab(ui, &st, pal),
                         DetailTab::RouteCheck => self.show_route_check_tab(ui, pal),
@@ -935,6 +965,14 @@ impl App {
             .small()
             .color(pal.text_secondary),
         );
+        let app_exe = file_name(&path);
+        let mut voice_on = st.voice_priority_apps.iter().any(|v| v.eq_ignore_ascii_case(&app_exe));
+        if ui
+            .checkbox(&mut voice_on, "Let this app borrow the line (outbound voice priority ahead of bulk uploads)")
+            .changed()
+        {
+            self.send(IpcRequest::SetVoicePriority { app_name: app_exe, enabled: voice_on });
+        }
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button(format!("Rehearse removing {}", file_name(&path))).clicked() {
@@ -1072,6 +1110,149 @@ impl App {
                     self.rehearsal_report = None;
                 }
             });
+        }
+    }
+
+    fn show_stutter_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
+        ui.label(
+            RichText::new("Time-aligned local stutter diagnostics & outbound voice priority")
+                .strong()
+                .color(pal.text_primary),
+        );
+        ui.label(
+            RichText::new(
+                "Measured locally on this PC. External ISP hops beyond the WireGuard peer are outside SplitVPN's visibility.",
+            )
+            .small()
+            .color(pal.text_secondary),
+        );
+        ui.add_space(6.0);
+
+        let prio_list = if st.voice_priority_apps.is_empty() {
+            "None selected".to_string()
+        } else {
+            st.voice_priority_apps.join(", ")
+        };
+        ui.label(
+            RichText::new(format!("Voice-priority apps (jump ahead of bulk uploads): {prio_list}"))
+                .small()
+                .color(pal.accent),
+        );
+        ui.add_space(8.0);
+
+        if st.stutter_samples.is_empty() {
+            ui.label(
+                RichText::new("No local stutter samples recorded yet. Click a live route arc while a tunnel is active.")
+                    .color(pal.text_secondary),
+            );
+            return;
+        }
+
+        // Synchronized 3-band time-aligned chart with hatched `Unavailable` RTT gaps.
+        let chart_w = ui.available_width().max(260.0);
+        let chart_h = 116.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), egui::Sense::hover());
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, CornerRadius::same(6), pal.surface);
+        p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+
+        let n = st.stutter_samples.len().max(1);
+        let pad_x = 10.0;
+        let pad_y = 20.0;
+        let inner = rect.shrink2(Vec2::new(pad_x, 8.0));
+        let plot_top = inner.top() + pad_y;
+        let plot_h = (inner.height() - pad_y - 16.0).max(28.0);
+        let col_w = inner.width() / n as f32;
+
+        p.text(
+            egui::pos2(inner.left(), inner.top()),
+            egui::Align2::LEFT_TOP,
+            "Bars: Bulk upload vs Voice priority | Line: Peer RTT (hatched = Unavailable)",
+            egui::FontId::proportional(11.0),
+            pal.text_secondary,
+        );
+
+        let max_kbps = st
+            .stutter_samples
+            .iter()
+            .map(|s| s.bulk_kbps + s.voice_kbps)
+            .max()
+            .unwrap_or(1000)
+            .max(1000) as f32;
+        let max_rtt = st
+            .stutter_samples
+            .iter()
+            .filter_map(|s| s.peer_rtt_ms)
+            .max()
+            .unwrap_or(50)
+            .max(50) as f32;
+
+        let mut prev_rtt: Option<egui::Pos2> = None;
+        for (i, s) in st.stutter_samples.iter().enumerate() {
+            let x0 = inner.left() + i as f32 * col_w + 1.5;
+            let x1 = inner.left() + (i + 1) as f32 * col_w - 1.5;
+            let xm = 0.5 * (x0 + x1);
+            let base_y = plot_top + plot_h;
+
+            // Bulk upload bar (muted border/elevated) + Voice bar (Signal Teal).
+            let bulk_h = (s.bulk_kbps as f32 / max_kbps) * (plot_h * 0.78);
+            let voice_h = ((s.voice_kbps as f32 / max_kbps) * (plot_h * 0.78)).max(if s.voice_kbps > 0 { 3.0 } else { 0.0 });
+            if bulk_h > 0.5 {
+                p.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x0, base_y - bulk_h), egui::pos2(x1, base_y)),
+                    CornerRadius::same(1),
+                    pal.border,
+                );
+            }
+            if voice_h > 0.5 {
+                p.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x0, base_y - voice_h), egui::pos2(x1, base_y)),
+                    CornerRadius::same(1),
+                    pal.accent,
+                );
+            }
+
+            // Peer RTT line or honest hatched `Unavailable` column.
+            if let Some(rtt) = s.peer_rtt_ms {
+                let y = base_y - (rtt as f32 / max_rtt) * (plot_h * 0.92);
+                let pt = egui::pos2(xm, y);
+                if let Some(p0) = prev_rtt {
+                    p.line_segment([p0, pt], Stroke::new(2.0, pal.protected));
+                }
+                p.circle_filled(pt, 2.5, pal.protected);
+                prev_rtt = Some(pt);
+            } else {
+                prev_rtt = None;
+                let gap = egui::Rect::from_min_max(egui::pos2(x0, plot_top), egui::pos2(x1, base_y));
+                let hatch = Stroke::new(1.0, pal.warning);
+                for k in 0..4 {
+                    let yy = gap.top() + (k as f32 / 4.0) * gap.height();
+                    p.line_segment([egui::pos2(gap.left(), yy + 6.0), egui::pos2(gap.right(), yy)], hatch);
+                }
+            }
+        }
+        p.text(
+            egui::pos2(inner.left(), inner.bottom()),
+            egui::Align2::LEFT_BOTTOM,
+            "Hatched columns = Peer RTT Unavailable (never interpolated)",
+            egui::FontId::proportional(10.5),
+            pal.warning,
+        );
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Recent aligned samples (keyboard table equivalent)").small().strong().color(pal.text_secondary));
+        for s in st.stutter_samples.iter().rev().take(6) {
+            let rtt_txt = s.peer_rtt_ms.map(|m| format!("{m:>3} ms")).unwrap_or_else(|| "Unavailable".into());
+            let delay_ms = s.local_queue_delay_us as f64 / 1000.0;
+            ui.label(
+                RichText::new(format!(
+                    "-{:>2}s | Queue {:>4.2} ms | RTT {:<11} | Bulk {:>5} kbps | Voice {:>3} kbps | Preempted {} pkts",
+                    s.secs_ago, delay_ms, rtt_txt, s.bulk_kbps, s.voice_kbps, s.voice_preempted_pkts
+                ))
+                .monospace()
+                .small()
+                .color(if s.peer_rtt_ms.is_none() { pal.warning } else { pal.text_primary }),
+            );
         }
     }
 

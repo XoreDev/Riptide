@@ -486,6 +486,8 @@ impl ServiceRuntime {
             active_trial: self.trial.info(now),
             exits: Vec::new(),
             protect_child_processes: self.settings.protect_child_processes,
+            voice_priority_apps: self.settings.voice_priority_apps.clone(),
+            stutter_samples: Vec::new(),
         }
     }
 
@@ -704,6 +706,21 @@ impl ServiceRuntime {
             }
             IpcRequest::SetLineagePolicy { enabled } => {
                 self.settings.protect_child_processes = enabled;
+                self.save_user_settings();
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetVoicePriority { app_name, enabled } => {
+                let norm = app_name.trim().to_ascii_lowercase();
+                if norm.is_empty() || norm.len() > 128 {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "Invalid app name for voice priority.".into(),
+                    };
+                }
+                self.settings.voice_priority_apps.retain(|a| !a.eq_ignore_ascii_case(&norm));
+                if enabled {
+                    self.settings.voice_priority_apps.push(norm);
+                }
                 self.save_user_settings();
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }

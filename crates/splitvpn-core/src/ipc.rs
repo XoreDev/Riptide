@@ -91,6 +91,10 @@ pub enum IpcRequest {
     SetLineagePolicy {
         enabled: bool,
     },
+    SetVoicePriority {
+        app_name: String,
+        enabled: bool,
+    },
     ExportRedactedSupport,
     ShutdownService,
 }
@@ -203,6 +207,7 @@ pub fn authorize_request(
         | IpcRequest::UndoTrial
         | IpcRequest::CommitTrial
         | IpcRequest::SetLineagePolicy { .. }
+        | IpcRequest::SetVoicePriority { .. }
         | IpcRequest::ExportRedactedSupport
         | IpcRequest::SetOverride { .. }
         | IpcRequest::SetApps { .. }

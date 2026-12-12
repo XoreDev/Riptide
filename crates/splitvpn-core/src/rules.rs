@@ -23,6 +23,9 @@ pub struct Settings {
     /// Inherit protection for child helper processes spawned by selected launchers (Ticket 8).
     #[serde(default)]
     pub protect_child_processes: bool,
+    /// App executable names given outbound voice priority ahead of bulk uploads (Ticket 9).
+    #[serde(default)]
+    pub voice_priority_apps: Vec<String>,
 }
 
 fn yes() -> bool {

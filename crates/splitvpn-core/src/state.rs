@@ -7,6 +7,7 @@
 
 use crate::multi_exit::ExitSummary;
 use crate::rehearsal::ActiveTrialInfo;
+use crate::scheduler::StutterSample;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -101,6 +102,10 @@ pub struct ServiceState {
     pub exits: Vec<ExitSummary>,
     /// Whether child helper processes inherit parent-launcher protection (Ticket 8).
     pub protect_child_processes: bool,
+    /// Apps prioritized ahead of bulk tunnel uploaders (Ticket 9).
+    pub voice_priority_apps: Vec<String>,
+    /// Chronological 1-Hz local stutter diagnostics samples (Ticket 9).
+    pub stutter_samples: Vec<StutterSample>,
 }
 
 impl ServiceState {

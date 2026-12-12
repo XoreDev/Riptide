@@ -25,6 +25,7 @@ fn main() {
                     Some("unknown") => Some(gui::DemoScenario::UnknownState),
                     Some("rehearse") => Some(gui::DemoScenario::Rehearse),
                     Some("multiexit") => Some(gui::DemoScenario::MultiExit),
+                    Some("stutter") => Some(gui::DemoScenario::Stutter),
                     _ => Some(gui::DemoScenario::Protected),
                 };
             }

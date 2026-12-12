@@ -9,6 +9,7 @@ pub mod receipts;
 pub mod rehearsal;
 pub mod router;
 pub mod rules;
+pub mod scheduler;
 pub mod state;
 pub mod vault;
 pub mod warp;
