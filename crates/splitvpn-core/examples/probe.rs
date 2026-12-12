@@ -5,8 +5,8 @@
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use splitvpn::config::WgConfig;
-use splitvpn::packet::{self, PROTO_TCP, PROTO_UDP};
+use splitvpn_core::config::WgConfig;
+use splitvpn_core::packet::{self, PROTO_TCP, PROTO_UDP};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 

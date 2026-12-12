@@ -3,9 +3,9 @@
 
 fn main() -> anyhow::Result<()> {
     let agreed = std::env::args().any(|a| a == "--accept-warp-terms");
-    let path = splitvpn::warp::account_path();
+    let path = splitvpn_core::warp::account_path();
     let t = std::time::Instant::now();
-    let cfg = splitvpn::warp::prepare(&path, agreed, &|m| println!("{m}"))?;
+    let cfg = splitvpn_core::warp::prepare(&path, agreed, &|m| println!("{m}"))?;
     println!(
         "ready in {} ms: endpoint {}, tunnel address {}, account file {}",
         t.elapsed().as_millis(),

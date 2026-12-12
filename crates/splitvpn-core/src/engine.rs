@@ -370,7 +370,11 @@ mod tests {
     /// Skipped when the DLL has not been placed in target\debug.
     #[test]
     fn capture_filter_compiles() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("debug");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = [manifest.join("target").join("debug"), manifest.join("..").join("..").join("target").join("debug")]
+            .into_iter()
+            .find(|d| d.join("WinDivert.dll").exists())
+            .unwrap_or_else(|| manifest.join("target").join("debug"));
         let Ok(lib) = WinDivertLib::load(&dir) else {
             eprintln!("WinDivert.dll not in target\\debug; skipping");
             return;

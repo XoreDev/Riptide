@@ -1,0 +1,802 @@
+//! `splitvpn-svc`: hardened privileged Windows Service owning WinDivert, WFP ALE
+//! idle guard, WireGuard tunnel(s), and the local-only Named Pipe IPC server.
+
+mod scm;
+
+use anyhow::{bail, Context, Result};
+use splitvpn_core::config::WgConfig;
+use splitvpn_core::engine::{self, Engine};
+use splitvpn_core::ipc::{
+    self, CallerIdentity, ErrorCode, IpcRequest, IpcResponse, MAX_APPS_COUNT,
+    MAX_CONFIG_TEXT_BYTES, PIPE_NAME, SERVICE_PIPE_SDDL,
+};
+use splitvpn_core::rules::{self, AppRules, Settings};
+use splitvpn_core::state::{
+    AutoConnectController, DataPathState, DesiredEngine, EnforcementState, HandshakeState,
+    OverrideMode, ServiceState,
+};
+use splitvpn_core::win::{self, wfp::WfpAppBlocker, Address, Divert, WinDivertLib};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_GRACE_SECS: u64 = 15;
+const MAX_IPC_WORKERS: usize = 16;
+const RECONNECT_COOLDOWN: Duration = Duration::from_secs(3);
+
+type PrepMsg = (u64, Result<WgConfig, String>);
+
+struct WorkerSlot(Arc<AtomicUsize>);
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ServiceRuntime {
+    ctrl: AutoConnectController,
+    settings: Settings,
+    config_name: Option<String>,
+    owner_sid: Option<String>,
+    engine: Option<Engine>,
+    blocker: Option<WfpAppBlocker>,
+    desired_guarded: Vec<PathBuf>,
+    applied_guarded: Vec<PathBuf>,
+    cached_warp: Option<WgConfig>,
+    cached_own: Option<WgConfig>,
+    prep_rx: Option<mpsc::Receiver<PrepMsg>>,
+    prep_status: Arc<Mutex<Option<String>>>,
+    last_reconnect_at: Option<Instant>,
+    last_error: Option<String>,
+    last_rx_bytes: usize,
+    tx_without_rx_since: Option<Instant>,
+    verified_rtt_ms: Option<u32>,
+    verified_at: Option<Instant>,
+    active_apps: Vec<String>,
+    grace_remaining: Option<u64>,
+    windivert_dir: PathBuf,
+    data_root: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+}
+
+/// Safe `%ProgramData%\splitvpn` root; refuses reparse points (C-4 fix).
+fn secure_data_root() -> Result<PathBuf> {
+    let pd = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .context("ProgramData environment variable is unset")?;
+    let root = pd.join("splitvpn");
+    if root.exists() && win::is_reparse_point(&root) {
+        bail!("refusing to use reparse point {}", root.display());
+    }
+    Ok(root)
+}
+
+impl ServiceRuntime {
+    fn new(data_root: PathBuf, windivert_dir: PathBuf, stop_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            ctrl: AutoConnectController::new(Duration::from_secs(DEFAULT_GRACE_SECS)),
+            settings: Settings { tunnel_dns: false, ..Default::default() },
+            config_name: None,
+            owner_sid: None,
+            engine: None,
+            blocker: None,
+            desired_guarded: Vec::new(),
+            applied_guarded: Vec::new(),
+            cached_warp: None,
+            cached_own: None,
+            prep_rx: None,
+            prep_status: Arc::new(Mutex::new(None)),
+            last_reconnect_at: None,
+            last_error: None,
+            last_rx_bytes: 0,
+            tx_without_rx_since: None,
+            verified_rtt_ms: None,
+            verified_at: None,
+            active_apps: Vec::new(),
+            grace_remaining: None,
+            windivert_dir,
+            data_root,
+            stop_flag,
+        }
+    }
+
+    fn user_settings_path(&self) -> Option<PathBuf> {
+        let sid = self.owner_sid.as_deref()?;
+        let safe = ipc::sanitize_sid_dirname(sid).ok()?;
+        let users_dir = self.data_root.join("users");
+        if users_dir.exists() && win::is_reparse_point(&users_dir) {
+            return None;
+        }
+        let user_dir = users_dir.join(safe);
+        if user_dir.exists() && win::is_reparse_point(&user_dir) {
+            return None;
+        }
+        Some(user_dir.join("settings.toml"))
+    }
+
+    fn load_user_settings(&mut self) {
+        let Some(path) = self.user_settings_path() else { return };
+        if path.exists() && !win::is_reparse_point(&path) {
+            if let Ok(s) = Settings::load(&path) {
+                self.settings = s;
+            }
+        }
+    }
+
+    fn save_user_settings(&mut self) {
+        let Some(path) = self.user_settings_path() else { return };
+        if self.data_root.exists() && win::is_reparse_point(&self.data_root) {
+            self.last_error = Some("Refused saving settings to reparse point.".into());
+            return;
+        }
+        if let Err(e) = self.settings.save(&path) {
+            self.last_error = Some(format!("Could not save settings: {e}"));
+        }
+    }
+
+    fn reset_user_session(&mut self) {
+        self.invalidate_prep();
+        self.stop_engine();
+        self.clear_blocker();
+        self.owner_sid = None;
+        self.cached_own = None;
+        self.cached_warp = None;
+        self.active_apps.clear();
+        self.settings = Settings { tunnel_dns: false, ..Default::default() };
+        self.ctrl.set_override(OverrideMode::AutoConnect);
+    }
+
+    fn invalidate_prep(&mut self) {
+        self.ctrl.bump_generation();
+        self.prep_rx = None;
+        *self.prep_status.lock().unwrap() = None;
+    }
+
+    fn stop_engine(&mut self) {
+        if let Some(e) = self.engine.take() {
+            e.stop();
+        }
+        self.last_rx_bytes = 0;
+        self.tx_without_rx_since = None;
+        self.verified_at = None;
+    }
+
+    fn clear_blocker(&mut self) {
+        if let Some(mut b) = self.blocker.take() {
+            let _ = b.clear();
+        }
+        self.desired_guarded.clear();
+        self.applied_guarded.clear();
+    }
+
+    /// Expand version-wildcarded rules to concrete local `.exe` files on disk.
+    fn concrete_guarded_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &self.settings.apps {
+            if !win::is_reparse_point(p) && p.exists() && seen.insert(rules::normalize(p)) {
+                out.push(p.clone());
+            }
+            if let (Some(exe_name), Some(parent)) = (p.file_name(), p.parent())
+                && let Some(grandparent) = parent.parent()
+                && !win::is_reparse_point(grandparent)
+                && let Ok(entries) = std::fs::read_dir(grandparent)
+            {
+                let rule = AppRules::new(std::slice::from_ref(p));
+                for ent in entries.flatten().take(32) {
+                    let cand = ent.path().join(exe_name);
+                    if !win::is_reparse_point(&cand)
+                        && cand.exists()
+                        && rule.matches(&cand)
+                        && seen.insert(rules::normalize(&cand))
+                    {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Install/refresh dynamic WFP ALE idle block filters without 1 Hz thrashing (M-1 fix).
+    fn ensure_idle_guard(&mut self) {
+        let desired = self.concrete_guarded_paths();
+        if self.blocker.is_some() && self.desired_guarded == desired {
+            return;
+        }
+        self.desired_guarded = desired.clone();
+        if desired.is_empty() {
+            self.clear_blocker();
+            return;
+        }
+        match WfpAppBlocker::open() {
+            Ok(mut b) => {
+                let mut applied = Vec::new();
+                for p in &desired {
+                    if let Err(e) = b.block_app(p) {
+                        self.last_error = Some(format!("WFP guard for {}: {e}", p.display()));
+                    } else {
+                        applied.push(p.clone());
+                    }
+                }
+                // Swap new active session in before dropping old one (no unguarded gap).
+                let old = self.blocker.replace(b);
+                drop(old);
+                self.applied_guarded = applied;
+            }
+            Err(e) => {
+                self.last_error = Some(format!("WFP idle guard unavailable: {e}"));
+            }
+        }
+    }
+
+    fn start_tunnel_with(&mut self, cfg: &WgConfig) {
+        let rules = AppRules::new(&self.settings.apps);
+        match Engine::start(cfg, rules, self.settings.tunnel_dns, &self.windivert_dir) {
+            Ok(eng) => {
+                self.engine = Some(eng);
+                // Remove WFP block ONLY after WinDivert NETWORK is actively capturing!
+                self.clear_blocker();
+                self.last_error = None;
+                self.last_rx_bytes = 0;
+                self.tx_without_rx_since = None;
+                self.verified_at = None;
+            }
+            Err(e) => {
+                // Keep WFP guard engaged so selected apps stay safely blocked on engine failure.
+                self.ensure_idle_guard();
+                self.last_error = Some(format!("Engine start failed: {e:#}"));
+            }
+        }
+    }
+
+    fn ensure_tunnel_active(&mut self) {
+        if self.engine.is_some() {
+            return;
+        }
+        // Keep WFP block armed while preparing/starting tunnel (eliminates M-1 leak window!).
+        self.ensure_idle_guard();
+
+        if let Some(rx) = &self.prep_rx {
+            match rx.try_recv() {
+                Ok((gen_id, Ok(cfg))) => {
+                    self.prep_rx = None;
+                    *self.prep_status.lock().unwrap() = None;
+                    if self.ctrl.accept_generation(gen_id) {
+                        self.cached_warp = Some(cfg.clone());
+                        self.start_tunnel_with(&cfg);
+                    }
+                    return;
+                }
+                Ok((gen_id, Err(e))) => {
+                    self.prep_rx = None;
+                    *self.prep_status.lock().unwrap() = None;
+                    if self.ctrl.accept_generation(gen_id) {
+                        self.last_error = Some(e);
+                    }
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prep_rx = None;
+                    *self.prep_status.lock().unwrap() = None;
+                }
+            }
+        }
+
+        if self.settings.use_own_config {
+            match self.cached_own.clone() {
+                Some(cfg) => self.start_tunnel_with(&cfg),
+                None => self.last_error = Some("Import a valid WireGuard .conf profile first.".into()),
+            }
+            return;
+        }
+        if let Some(cfg) = self.cached_warp.clone() {
+            self.start_tunnel_with(&cfg);
+            return;
+        }
+        if !self.settings.warp_tos_accepted {
+            self.last_error = Some("Import a WireGuard .conf or accept personal WARP terms first.".into());
+            return;
+        }
+        let Some(warp_path) = self.user_settings_path().map(|p| p.with_file_name("warp-account.toml")) else {
+            self.last_error = Some("Cannot determine secure per-user storage path.".into());
+            return;
+        };
+        let req_gen = self.ctrl.bump_generation();
+        let (tx, rx) = mpsc::channel();
+        let status = self.prep_status.clone();
+        *status.lock().unwrap() = Some("Preparing WARP endpoint...".into());
+        let _ = std::thread::Builder::new().name("warp-prep".into()).spawn(move || {
+            let report = |m: &str| {
+                *status.lock().unwrap() = Some(m.to_string());
+            };
+            let res = splitvpn_core::warp::prepare(&warp_path, true, &report).map_err(|e| format!("{e:#}"));
+            let _ = tx.send((req_gen, res));
+        });
+        self.prep_rx = Some(rx);
+    }
+
+    fn scan_running_selected(&mut self, sys: &mut sysinfo::System) {
+        if self.settings.apps.is_empty() {
+            self.active_apps.clear();
+            return;
+        }
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let rules = AppRules::new(&self.settings.apps);
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        for p in sys.processes().values() {
+            if let Some(exe) = p.exe()
+                && rules.matches(exe)
+            {
+                let name = p.name().to_string_lossy().into_owned();
+                if seen.insert(name.to_lowercase()) {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort_by_key(|a| a.to_lowercase());
+        self.active_apps = names;
+    }
+
+    fn reconcile(&mut self, now: Instant) {
+        let (desired, grace_rem) =
+            self.ctrl.evaluate(self.settings.apps.len(), self.active_apps.len(), now);
+        self.grace_remaining = grace_rem;
+
+        match desired {
+            DesiredEngine::Off => {
+                self.invalidate_prep();
+                self.stop_engine();
+                self.clear_blocker();
+            }
+            DesiredEngine::IdleGuard => {
+                self.ensure_idle_guard();
+                self.stop_engine();
+            }
+            DesiredEngine::TunnelActive => {
+                self.ensure_tunnel_active();
+            }
+        }
+
+        if let Some(eng) = &self.engine {
+            let st = eng.stats();
+            if st.rx_bytes > self.last_rx_bytes {
+                self.last_rx_bytes = st.rx_bytes;
+                self.verified_at = Some(now);
+                self.tx_without_rx_since = None;
+            } else if st.tx_bytes > 0 && st.rx_bytes == 0 && st.handshake_age.is_some() {
+                self.tx_without_rx_since.get_or_insert(now);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> ServiceState {
+        let now = Instant::now();
+        let prep_status = self.prep_status.lock().unwrap().clone();
+        let (handshake, data_path, tx_bytes, rx_bytes, tunnelled_flows, packets_tunnelled, endpoint, tunnel_ip, eng_err) =
+            if let Some(eng) = &self.engine {
+                let s = eng.stats();
+                let ep_str = s.endpoint.map(|e| e.to_string());
+                let hs = match (s.handshake_age, &ep_str) {
+                    (Some(age), Some(ep)) => HandshakeState::Established {
+                        age_secs: age.as_secs(),
+                        peer_endpoint: ep.clone(),
+                    },
+                    _ => HandshakeState::Handshaking,
+                };
+                let dp = if let Some(since) = self.tx_without_rx_since
+                    && now.saturating_duration_since(since) >= Duration::from_secs(5)
+                {
+                    DataPathState::Blackholed {
+                        tx_without_rx_secs: now.saturating_duration_since(since).as_secs(),
+                    }
+                } else if let Some(vt) = self.verified_at {
+                    DataPathState::Verified {
+                        rtt_ms: self.verified_rtt_ms,
+                        checked_ago_secs: now.saturating_duration_since(vt).as_secs(),
+                        probe_scope: "live-tunnel-rx".into(),
+                    }
+                } else {
+                    DataPathState::Unverified
+                };
+                (
+                    hs,
+                    dp,
+                    s.tx_bytes as u64,
+                    s.rx_bytes as u64,
+                    s.tunnelled_flows,
+                    s.packets_tunnelled,
+                    ep_str,
+                    s.tunnel_ip.map(|ip| ip.to_string()),
+                    s.last_error,
+                )
+            } else {
+                (HandshakeState::None, DataPathState::Unverified, 0, 0, 0, 0, None, None, None)
+            };
+
+        let enforcement = if self.ctrl.override_mode() == OverrideMode::ExplicitlyOff {
+            EnforcementState::Off
+        } else if self.engine.is_some() {
+            EnforcementState::Capturing { active_apps: self.active_apps.clone() }
+        } else if self.blocker.is_some() {
+            EnforcementState::IdleGuarded { guarded_apps: self.applied_guarded.len() }
+        } else if let Some(err) = &self.last_error {
+            EnforcementState::Degraded { reason: err.clone() }
+        } else {
+            EnforcementState::Off
+        };
+
+        ServiceState {
+            override_mode: self.ctrl.override_mode(),
+            enforcement,
+            handshake,
+            data_path,
+            config_generation: self.ctrl.config_generation(),
+            grace_remaining_secs: self.grace_remaining,
+            tx_bytes,
+            rx_bytes,
+            tunnelled_flows,
+            packets_tunnelled,
+            tunnel_ip,
+            endpoint,
+            apps: self.settings.apps.clone(),
+            tunnel_dns: self.settings.tunnel_dns,
+            use_own_config: self.settings.use_own_config,
+            config_name: self.config_name.clone(),
+            warp_tos_accepted: self.settings.warp_tos_accepted,
+            preparing_status: prep_status,
+            last_error: eng_err.or_else(|| self.last_error.clone()),
+            owner_sid: self.owner_sid.clone(),
+        }
+    }
+
+    fn handle_request(&mut self, caller: &CallerIdentity, req: IpcRequest) -> IpcResponse {
+        if let Err((code, message)) = ipc::authorize_request(caller, self.owner_sid.as_deref(), &req) {
+            return IpcResponse::Error { code, message };
+        }
+        // Never bind owner_sid on Hello (H-4 fix); bind only on first authenticated interactive request.
+        if !matches!(req, IpcRequest::Hello { .. })
+            && self.owner_sid.is_none()
+            && caller.session_id != 0
+            && let Ok(safe_sid) = ipc::sanitize_sid_dirname(&caller.user_sid)
+        {
+            self.owner_sid = Some(safe_sid);
+            self.load_user_settings();
+        }
+        match req {
+            IpcRequest::Hello { min_proto, max_proto, .. } => match ipc::negotiate_protocol(min_proto, max_proto) {
+                Some(v) => IpcResponse::Welcome {
+                    negotiated_proto: v,
+                    service_version: SERVICE_VERSION.into(),
+                    capabilities: vec![
+                        "state_v1".into(),
+                        "wfp_idle_guard".into(),
+                        "auto_connect".into(),
+                    ],
+                },
+                None => IpcResponse::Error {
+                    code: ErrorCode::IncompatibleProtocol,
+                    message: format!(
+                        "Client protocol {min_proto}..={max_proto} incompatible with service {}..={}",
+                        ipc::PROTO_MIN,
+                        ipc::PROTO_MAX
+                    ),
+                },
+            },
+            IpcRequest::GetState => IpcResponse::State { state: Box::new(self.snapshot()) },
+            IpcRequest::SetOverride { mode } => {
+                self.ctrl.set_override(mode);
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetApps { apps } => {
+                if apps.len() > MAX_APPS_COUNT {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("At most {MAX_APPS_COUNT} app rules are allowed."),
+                    };
+                }
+                for p in &apps {
+                    if let Err(e) = win::validate_local_exe_path(p, caller.is_admin) {
+                        return IpcResponse::Error { code: ErrorCode::InvalidRequest, message: e.to_string() };
+                    }
+                }
+                self.settings.apps = apps;
+                self.save_user_settings();
+                // Arm WFP idle guard BEFORE stopping engine so zero packets leak (M-1 fix).
+                if self.engine.is_some() {
+                    self.ensure_idle_guard();
+                    self.stop_engine();
+                }
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetConfig {
+                use_own_config,
+                config_name,
+                config_text,
+                tunnel_dns,
+                warp_tos_accepted,
+            } => {
+                // Machine-wide port-53 DNS redirect requires Admin privilege (H-2 fix).
+                if tunnel_dns && !caller.is_admin {
+                    return IpcResponse::Error {
+                        code: ErrorCode::AccessDenied,
+                        message: "Enabling machine-wide DNS tunnelling requires administrator privileges.".into(),
+                    };
+                }
+                if let Some(ref text) = config_text {
+                    if text.len() > MAX_CONFIG_TEXT_BYTES {
+                        return IpcResponse::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: format!("WireGuard config exceeds {MAX_CONFIG_TEXT_BYTES} byte limit."),
+                        };
+                    }
+                    match WgConfig::parse(text) {
+                        Ok(cfg) => {
+                            self.cached_own = Some(cfg);
+                            self.config_name = config_name.map(|n| {
+                                PathBuf::from(n)
+                                    .file_name()
+                                    .map(|f| f.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "imported.conf".into())
+                            });
+                        }
+                        Err(e) => {
+                            return IpcResponse::Error {
+                                code: ErrorCode::InvalidRequest,
+                                message: format!("Invalid WireGuard configuration: {e}"),
+                            };
+                        }
+                    }
+                }
+                self.invalidate_prep();
+                self.settings.use_own_config = use_own_config;
+                self.settings.tunnel_dns = tunnel_dns;
+                self.settings.warp_tos_accepted = warp_tos_accepted;
+                self.save_user_settings();
+                self.ensure_idle_guard();
+                self.stop_engine();
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::ReconnectNow => {
+                let now = Instant::now();
+                if let Some(prev) = self.last_reconnect_at
+                    && now.saturating_duration_since(prev) < RECONNECT_COOLDOWN
+                {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "Reconnect is cooling down; try again in a few seconds.".into(),
+                    };
+                }
+                self.last_reconnect_at = Some(now);
+                self.invalidate_prep();
+                self.cached_warp = None;
+                self.ensure_idle_guard();
+                self.stop_engine();
+                self.reconcile(now);
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::ShutdownService => {
+                self.stop_flag.store(true, Ordering::SeqCst);
+                IpcResponse::Ok
+            }
+        }
+    }
+}
+
+fn run_service_loop(stop: &AtomicBool, session_reset: &AtomicBool, pipe_name: &str, sddl: &str) {
+    let data_root = match secure_data_root() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fatal: {e:#}");
+            return;
+        }
+    };
+    let stop_arc = Arc::new(AtomicBool::new(false));
+    let rt = Arc::new(Mutex::new(ServiceRuntime::new(
+        data_root,
+        engine::exe_dir(),
+        stop_arc.clone(),
+    )));
+
+    // Create first listening instance with FILE_FLAG_FIRST_PIPE_INSTANCE (C-2).
+    // The accept loop always pre-creates the next listening instance BEFORE
+    // spawning the worker that owns `stream`, so the kernel pipe refcount never
+    // drops to 0 (1 -> 2 -> 1) and no idle anchor handle steals client connects.
+    let first_listener = match ipc::create_pipe_instance(pipe_name, sddl, true) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("fatal: could not create first named pipe {pipe_name}: {e}");
+            return;
+        }
+    };
+
+    // Optional lightweight WinDivert SOCKET(SNIFF) wakeup thread with clean shutdown handle (L-1).
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let sock_handle_slot: Arc<Mutex<Option<Arc<Divert>>>> = Arc::new(Mutex::new(None));
+    let rt_sock = rt.clone();
+    let stop_sock = stop_arc.clone();
+    let slot_sock = sock_handle_slot.clone();
+    let sock_thread = std::thread::Builder::new().name("socket-wake".into()).spawn(move || {
+        let wd_dir = rt_sock.lock().unwrap().windivert_dir.clone();
+        let Ok(lib) = WinDivertLib::load(&wd_dir).map(Arc::new) else { return };
+        let Ok(handle) = Divert::open_layer(
+            lib,
+            "event == CONNECT or event == BIND",
+            win::LAYER_SOCKET,
+            0,
+            win::FLAG_SNIFF | win::FLAG_RECV_ONLY,
+        )
+        .map(Arc::new) else {
+            return;
+        };
+        *slot_sock.lock().unwrap() = Some(handle.clone());
+        let mut addr = Address::default();
+        let mut dummy = [0u8; 64];
+        while !stop_sock.load(Ordering::Relaxed) {
+            if handle.recv(&mut dummy, &mut addr).is_err() {
+                break;
+            }
+            let pid = addr.socket_process_id();
+            if let Some(path) = win::process_path(pid) {
+                let matched = {
+                    let guard = rt_sock.lock().unwrap();
+                    AppRules::new(&guard.settings.apps).matches(&path)
+                };
+                if matched {
+                    let _ = wake_tx.send(());
+                }
+            }
+        }
+    });
+
+    // Hardened named-pipe IPC server thread with bounded concurrency (H-5).
+    let rt_ipc = rt.clone();
+    let stop_ipc = stop_arc.clone();
+    let pipe_owned = pipe_name.to_string();
+    let sddl_owned = sddl.to_string();
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let _ipc_thread = std::thread::Builder::new().name("ipc-server".into()).spawn(move || {
+        let mut next_listener = Some(first_listener);
+        while !stop_ipc.load(Ordering::Relaxed) {
+            let srv = match next_listener.take() {
+                Some(s) => s,
+                None => match ipc::create_pipe_instance(&pipe_owned, &sddl_owned, false) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("pipe create error: {e}");
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                },
+            };
+            let Ok((caller, mut stream)) = srv.accept() else {
+                continue;
+            };
+            // Pre-create next listening instance BEFORE handing `stream` to the
+            // worker thread so pipe refcount stays >= 1 across disconnects (C-2).
+            next_listener = ipc::create_pipe_instance(&pipe_owned, &sddl_owned, false).ok();
+            let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_IPC_WORKERS {
+                active_workers.fetch_sub(1, Ordering::AcqRel);
+                let _ = ipc::write_frame(
+                    &mut stream,
+                    &IpcResponse::Error {
+                        code: ErrorCode::Internal,
+                        message: "Too many concurrent IPC clients.".into(),
+                    },
+                );
+                continue;
+            }
+            let rt_c = rt_ipc.clone();
+            let slot = WorkerSlot(active_workers.clone());
+            let spawned = std::thread::Builder::new().name("ipc-worker".into()).spawn(move || {
+                let _slot = slot;
+                let mut negotiated = false;
+                loop {
+                    let Ok(req) = ipc::read_frame::<_, IpcRequest>(&mut stream) else {
+                        break;
+                    };
+                    let resp = if !negotiated {
+                        match &req {
+                            IpcRequest::Hello { .. } => {
+                                let r = rt_c.lock().unwrap().handle_request(&caller, req);
+                                if matches!(r, IpcResponse::Welcome { .. }) {
+                                    negotiated = true;
+                                }
+                                r
+                            }
+                            _ => IpcResponse::Error {
+                                code: ErrorCode::InvalidRequest,
+                                message: "First IPC message must be Hello.".into(),
+                            },
+                        }
+                    } else {
+                        rt_c.lock().unwrap().handle_request(&caller, req)
+                    };
+                    if ipc::write_frame(&mut stream, &resp).is_err() {
+                        break;
+                    }
+                }
+            });
+            if spawned.is_err() {
+                // WorkerSlot was moved into closure or dropped on spawn failure.
+            }
+        }
+    });
+
+    // Main reconcile loop.
+    let mut sys = sysinfo::System::new();
+    while !stop.load(Ordering::Relaxed) && !stop_arc.load(Ordering::Relaxed) {
+        if session_reset.swap(false, Ordering::SeqCst) {
+            rt.lock().unwrap().reset_user_session();
+        }
+        {
+            let mut guard = rt.lock().unwrap();
+            guard.scan_running_selected(&mut sys);
+            guard.reconcile(Instant::now());
+        }
+        let _ = wake_rx.recv_timeout(Duration::from_secs(1));
+    }
+
+    stop_arc.store(true, Ordering::SeqCst);
+    if let Some(h) = sock_handle_slot.lock().unwrap().take() {
+        h.shutdown();
+    }
+    {
+        let mut guard = rt.lock().unwrap();
+        guard.stop_engine();
+        guard.clear_blocker();
+    }
+    if let Ok(t) = sock_thread {
+        let _ = t.join();
+    }
+}
+
+fn scm_entry(stop: &AtomicBool, session_reset: &AtomicBool) {
+    run_service_loop(stop, session_reset, PIPE_NAME, SERVICE_PIPE_SDDL);
+}
+
+fn main() -> Result<()> {
+    // Restrict default DLL search directories immediately at startup (H-1).
+    win::set_default_dll_directories_system32();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--install") => {
+            let exe = std::env::current_exe().context("current_exe")?;
+            scm::install_service(&exe)?;
+            println!("Installed Windows service '{}' ({})", scm::SERVICE_NAME, exe.display());
+            Ok(())
+        }
+        Some("--uninstall") => {
+            scm::uninstall_service()?;
+            println!("Uninstalled Windows service '{}'", scm::SERVICE_NAME);
+            Ok(())
+        }
+        Some("--console") => {
+            println!("splitvpn-svc {SERVICE_VERSION} running in console mode on {PIPE_NAME}");
+            let stop = AtomicBool::new(false);
+            let session_reset = AtomicBool::new(false);
+            run_service_loop(&stop, &session_reset, PIPE_NAME, SERVICE_PIPE_SDDL);
+            Ok(())
+        }
+        Some("-h") | Some("--help") => {
+            println!(
+                "splitvpn-svc [--console | --install | --uninstall]\n\
+                 Without flags, dispatches as Windows Service '{}'.",
+                scm::SERVICE_NAME
+            );
+            Ok(())
+        }
+        None => scm::run_dispatcher(scm_entry),
+        Some(other) => anyhow::bail!("unknown argument '{other}'"),
+    }
+}

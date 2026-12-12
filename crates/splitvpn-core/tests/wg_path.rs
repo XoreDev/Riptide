@@ -3,8 +3,8 @@
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use splitvpn::packet;
-use splitvpn::router::{Action, Owners, Router, RouterConfig};
+use splitvpn_core::packet;
+use splitvpn_core::router::{Action, Owners, Router, RouterConfig};
 use std::net::Ipv4Addr;
 use std::time::Instant;
 

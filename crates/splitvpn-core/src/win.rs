@@ -85,18 +85,183 @@ pub struct WinDivertLib {
     compile: CompileFn,
 }
 
+/// Pinned SHA-256 hashes of official WinDivert 2.2.2 x64 binaries
+/// (basil00/WinDivert v2.2.2, issue #411).
+pub const WINDIVERT_DLL_SHA256: &str =
+    "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2";
+pub const WINDIVERT_SYS_SHA256: &str =
+    "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
+
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetDefaultDllDirectories(flags: u32) -> i32;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetFileAttributesW(name: *const u16) -> u32;
+}
+
+/// Restrict default Win32 DLL search order to `%SystemRoot%\System32` to block
+/// CWD/application-dir side-loading in privileged services.
+pub fn set_default_dll_directories_system32() {
+    unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 (lowercase hex) for binary/manifest pinning
+/// with zero external crate dependencies.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+/// True if `path` exists and is an NTFS reparse point (symlink / junction).
+pub fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Validate a user-supplied executable path before the privileged service
+/// touches the filesystem or WFP. Rejects UNC paths, device/pipe paths,
+/// relative paths, traversal (`..`), non-`.exe` targets, reparse points, and
+/// (for non-admin callers) Windows OS / Defender directories.
+pub fn validate_local_exe_path(path: &Path, allow_system_paths: bool) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.len() < 7 || raw.len() > 512 {
+        bail!("executable path length out of bounds");
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        bail!("UNC and device paths are forbidden: {raw}");
+    }
+    let bytes = raw.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\') {
+        bail!("path must be an absolute local drive path (e.g. C:\\...): {raw}");
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        bail!("parent traversal ('..') is forbidden in app paths: {raw}");
+    }
+    let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !ext_ok {
+        bail!("app rule must point to an .exe file: {raw}");
+    }
+    if !allow_system_paths {
+        let lower = raw.replace('/', "\\").to_ascii_lowercase();
+        let sys_root = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| r"C:\Windows".into())
+            .to_ascii_lowercase();
+        if lower.starts_with(&format!("{sys_root}\\"))
+            || lower.contains(r"\windows defender\")
+            || lower.contains(r"\microsoft\windows defender\")
+        {
+            bail!("standard users cannot add Windows system or security binaries: {raw}");
+        }
+    }
+    if is_reparse_point(path) || path.parent().is_some_and(is_reparse_point) {
+        bail!("reparse points / junctions are forbidden in app paths: {raw}");
+    }
+    Ok(())
+}
+
 impl WinDivertLib {
-    /// Load `WinDivert.dll` from `dir` (the driver `WinDivert64.sys` must sit beside it).
+    /// Load `WinDivert.dll` from `dir` after verifying pinned SHA-256 hashes of
+    /// both `WinDivert.dll` and `WinDivert64.sys`, using hardened
+    /// `LoadLibraryExW` search flags (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | SYSTEM32`).
     pub fn load(dir: &Path) -> Result<Self> {
         let dll = dir.join("WinDivert.dll");
-        if !dll.exists() || !dir.join("WinDivert64.sys").exists() {
+        let sys = dir.join("WinDivert64.sys");
+        if !dll.exists() || !sys.exists() {
             bail!(
                 "WinDivert.dll and WinDivert64.sys must be next to splitvpn.exe ({})",
                 dir.display()
             );
         }
+        if is_reparse_point(dir) || is_reparse_point(&dll) || is_reparse_point(&sys) {
+            bail!("refusing to load WinDivert from a reparse point ({})", dir.display());
+        }
+        let dll_hash = sha256_hex(&std::fs::read(&dll).with_context(|| format!("read {}", dll.display()))?);
+        if dll_hash != WINDIVERT_DLL_SHA256 {
+            bail!("WinDivert.dll SHA-256 mismatch (got {dll_hash}, expected {WINDIVERT_DLL_SHA256})");
+        }
+        let sys_hash = sha256_hex(&std::fs::read(&sys).with_context(|| format!("read {}", sys.display()))?);
+        if sys_hash != WINDIVERT_SYS_SHA256 {
+            bail!("WinDivert64.sys SHA-256 mismatch (got {sys_hash}, expected {WINDIVERT_SYS_SHA256})");
+        }
         unsafe {
-            let lib = libloading::Library::new(&dll).with_context(|| format!("load {}", dll.display()))?;
+            use std::os::windows::ffi::OsStrExt;
+            let w: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let hmod = LoadLibraryExW(
+                w.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if hmod.is_null() {
+                bail!("LoadLibraryExW({}) failed: {}", dll.display(), std::io::Error::last_os_error());
+            }
+            let lib = libloading::os::windows::Library::from_raw(hmod as _);
+            let lib: libloading::Library = lib.into();
             let open = *lib.get::<OpenFn>(b"WinDivertOpen\0")?;
             let recv = *lib.get::<RecvFn>(b"WinDivertRecv\0")?;
             let send = *lib.get::<SendFn>(b"WinDivertSend\0")?;
@@ -461,6 +626,10 @@ pub mod wfp {
         condition_value: FwpConditionValue0,
     }
 
+    #[repr(C, align(8))]
+    #[derive(Clone, Copy, Default)]
+    struct FwpmFilterContext([u64; 2]);
+
     #[repr(C)]
     struct FwpmFilter0 {
         filter_key: Guid,
@@ -474,19 +643,21 @@ pub mod wfp {
         num_filter_conditions: u32,
         filter_condition: *mut FwpmFilterCondition0,
         action: FwpmAction0,
-        context: Guid, // 16-byte union { u64 rawContext; GUID providerContextKey; } (8-byte aligned via preceding fields)
+        context: FwpmFilterContext, // C union { UINT64 rawContext; GUID providerContextKey; } (8-byte aligned @ offset 152)
         reserved: *mut Guid,
         filter_id: u64,
         effective_weight: FwpValue0,
     }
 
-    // Verify exact Windows x64 ABI struct sizes against SDK 10.0.26100.0.
+    // Verify exact Windows x64 ABI struct sizes and offsets against SDK 10.0.26100.0.
     const _: () = assert!(std::mem::size_of::<Guid>() == 16);
     const _: () = assert!(std::mem::size_of::<FwpByteBlob>() == 16);
     const _: () = assert!(std::mem::size_of::<FwpValue0>() == 16);
     const _: () = assert!(std::mem::size_of::<FwpConditionValue0>() == 16);
     const _: () = assert!(std::mem::size_of::<FwpmAction0>() == 20);
     const _: () = assert!(std::mem::size_of::<FwpmFilterCondition0>() == 40);
+    const _: () = assert!(std::mem::offset_of!(FwpmFilter0, context) == 152);
+    const _: () = assert!(std::mem::size_of::<FwpmFilter0>() == 200);
 
     #[link(name = "fwpuclnt")]
     unsafe extern "system" {
@@ -598,7 +769,7 @@ pub mod wfp {
                     num_filter_conditions: 1,
                     filter_condition: &mut cond,
                     action: FwpmAction0 { r#type: FWP_ACTION_BLOCK, filter_type: Guid::default() },
-                    context: Guid::default(),
+                    context: FwpmFilterContext::default(),
                     reserved: std::ptr::null_mut(),
                     filter_id: 0,
                     effective_weight: FwpValue0 { r#type: FWP_EMPTY, val: 0 },
@@ -621,6 +792,7 @@ pub mod wfp {
         }
 
         /// Atomically remove all installed filters in this session.
+        /// Keeps `filter_ids` intact if transaction commit fails (M-1 fix).
         pub fn clear(&mut self) -> Result<()> {
             if self.filter_ids.is_empty() {
                 return Ok(());
@@ -629,7 +801,7 @@ pub mod wfp {
             if rc != 0 {
                 bail!("FwpmTransactionBegin0 (clear) failed: error {rc:#x}");
             }
-            for id in self.filter_ids.drain(..) {
+            for &id in &self.filter_ids {
                 let _ = unsafe { FwpmFilterDeleteById0(self.engine, id) };
             }
             let rc = unsafe { FwpmTransactionCommit0(self.engine) };
@@ -637,6 +809,7 @@ pub mod wfp {
                 unsafe { FwpmTransactionAbort0(self.engine) };
                 bail!("FwpmTransactionCommit0 (clear) failed: error {rc:#x}");
             }
+            self.filter_ids.clear();
             Ok(())
         }
     }
@@ -696,10 +869,31 @@ mod tests {
 
     #[test]
     fn socket_layer_filter_compiles() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("debug");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = [manifest.join("target").join("debug"), manifest.join("..").join("..").join("target").join("debug")]
+            .into_iter()
+            .find(|d| d.join("WinDivert.dll").exists())
+            .unwrap_or_else(|| manifest.join("target").join("debug"));
         let Ok(lib) = WinDivertLib::load(&dir) else {
             return;
         };
         lib.check_filter_layer("event == CONNECT or event == BIND", LAYER_SOCKET).unwrap();
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn validate_local_exe_path_blocks_unc_pipes_traversal_and_system_bins() {
+        assert!(validate_local_exe_path(Path::new(r"\\attacker\share\evil.exe"), false).is_err());
+        assert!(validate_local_exe_path(Path::new(r"\\.\pipe\evil.exe"), false).is_err());
+        assert!(validate_local_exe_path(Path::new(r"C:\Apps\..\Windows\cmd.exe"), false).is_err());
+        assert!(validate_local_exe_path(Path::new(r"C:\Apps\readme.txt"), false).is_err());
+        assert!(validate_local_exe_path(Path::new(r"C:\Windows\System32\svchost.exe"), false).is_err());
+        assert!(validate_local_exe_path(Path::new(r"C:\Windows\System32\svchost.exe"), true).is_ok());
+        assert!(validate_local_exe_path(Path::new(r"C:\Program Files\Mozilla Firefox\firefox.exe"), false).is_ok());
     }
 }

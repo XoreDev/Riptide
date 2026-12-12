@@ -9,7 +9,7 @@
 //!           cleanly once guard is dropped).
 
 use anyhow::{Context, Result};
-use splitvpn::win::{self, wfp::WfpAppBlocker, Address, Divert, WinDivertLib};
+use splitvpn_core::win::{self, wfp::WfpAppBlocker, Address, Divert, WinDivertLib};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ fn main() -> Result<()> {
         0,
         win::FLAG_SNIFF | win::FLAG_RECV_ONLY,
     )?);
-    let selected_norm = splitvpn::rules::normalize(&selected_exe);
+    let selected_norm = splitvpn_core::rules::normalize(&selected_exe);
     let sock_wakeups = Arc::new(AtomicU64::new(0));
     let sw_handle = sock_watch.clone();
     let sw_count = sock_wakeups.clone();
@@ -175,7 +175,7 @@ fn main() -> Result<()> {
             if sw_handle.recv(&mut dummy, &mut addr).is_ok() {
                 let pid = addr.socket_process_id();
                 if let Some(p) = win::process_path(pid)
-                    && splitvpn::rules::normalize(&p) == selected_norm
+                    && splitvpn_core::rules::normalize(&p) == selected_norm
                 {
                     sw_count.fetch_add(1, Ordering::SeqCst);
                 }
