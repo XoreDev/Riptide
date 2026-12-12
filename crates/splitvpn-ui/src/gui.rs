@@ -468,6 +468,7 @@ impl App {
                 match req {
                     IpcRequest::SetApps { apps } => st.apps = apps,
                     IpcRequest::SetAutoConnect { enabled } => st.auto_connect_enabled = enabled,
+                    IpcRequest::SetAvoidHomeCountry { enabled } => st.avoid_home_country = enabled,
                     IpcRequest::SetOverride { mode } => st.override_mode = mode,
                     IpcRequest::SetConfig { use_own_config, tunnel_dns, .. } => {
                         st.use_own_config = use_own_config;
@@ -1607,6 +1608,22 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(RichText::new(hint).small().color(pal.warning));
                 }
+                if let Some(conflict) = &st.home_country_conflict {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(pal.elevated)
+                        .stroke(Stroke::new(1.0, pal.warning))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(conflict).small().color(pal.warning));
+                                if widgets::secondary_button(ui, "Import another country .conf...", pal).clicked() {
+                                    self.import_conf_dialog(&st);
+                                }
+                            });
+                        });
+                }
                 if let Some(err) = &st.last_error {
                     ui.add_space(6.0);
                     ui.label(RichText::new(err).small().color(pal.blocked));
@@ -1616,7 +1633,7 @@ impl App {
         ui.add_space(12.0);
 
         // ---- Full-Height Scroll-Isolated Natural Earth Globe
-        let dock_wide = ui.available_width() >= 530.0;
+        let dock_wide = ui.available_width() >= 660.0;
         let dock_reserved_h = if dock_wide { 74.0 } else { 112.0 };
         let globe_h = (ui.available_height() - dock_reserved_h).max(200.0);
         let routes = self.routes_for_globe(&st);
@@ -1634,6 +1651,7 @@ impl App {
             .corner_radius(CornerRadius::same(12))
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     let mut ac = st.auto_connect_enabled;
                     if widgets::toggle_switch(ui, &mut ac, pal).clicked() {
@@ -1642,7 +1660,7 @@ impl App {
                     ui.label(RichText::new("Auto-Connect").size(13.0).color(pal.text_primary))
                         .on_hover_text("Automatically connects whenever one of your protected apps opens. Stays saved across restarts.");
 
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
 
                     let right_lbl = match &st.config_name {
                         Some(n) if st.use_own_config => n.as_str(),
@@ -1668,37 +1686,38 @@ impl App {
                         }
                     }
 
-                    let dns_tip = "Optional: sends website address lookups (DNS) through the VPN so your internet provider cannot see which sites you visit.";
-                    if dock_wide {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
-                                .on_hover_text(dns_tip);
-                            let mut dns = st.tunnel_dns;
-                            if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
-                                self.send(IpcRequest::SetConfig {
-                                    use_own_config: st.use_own_config,
-                                    config_name: st.config_name.clone(),
-                                    config_text: None,
-                                    tunnel_dns: dns,
-                                    warp_tos_accepted: true,
-                                });
-                            }
-                        });
-                    } else {
-                        ui.add_space(12.0);
-                        let mut dns = st.tunnel_dns;
-                        if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
-                            self.send(IpcRequest::SetConfig {
-                                use_own_config: st.use_own_config,
-                                config_name: st.config_name.clone(),
-                                config_text: None,
-                                tunnel_dns: dns,
-                                warp_tos_accepted: true,
-                            });
-                        }
-                        ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
-                            .on_hover_text(dns_tip);
+                    ui.add_space(10.0);
+
+                    let home_label = st
+                        .verified_origin
+                        .as_ref()
+                        .map(|o| format!("{} ({})", o.country_name, o.country_code))
+                        .unwrap_or_else(|| "your home country".into());
+                    let avoid_tip = format!(
+                        "Skip VPN servers located in {home_label}. Automatically switches to a saved foreign .conf server or alerts you if Free WARP routes locally."
+                    );
+                    let mut avoid = st.avoid_home_country;
+                    if widgets::toggle_switch(ui, &mut avoid, pal).clicked() {
+                        self.send(IpcRequest::SetAvoidHomeCountry { enabled: avoid });
                     }
+                    ui.label(RichText::new("Avoid my country").size(13.0).color(pal.text_primary))
+                        .on_hover_text(avoid_tip);
+
+                    ui.add_space(10.0);
+
+                    let dns_tip = "Optional: sends website address lookups (DNS) through the VPN so your internet provider cannot see which sites you visit.";
+                    let mut dns = st.tunnel_dns;
+                    if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
+                        self.send(IpcRequest::SetConfig {
+                            use_own_config: st.use_own_config,
+                            config_name: st.config_name.clone(),
+                            config_text: None,
+                            tunnel_dns: dns,
+                            warp_tos_accepted: true,
+                        });
+                    }
+                    ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
+                        .on_hover_text(dns_tip);
                 });
             });
     }
@@ -1794,6 +1813,33 @@ impl App {
                             self.send(IpcRequest::ExportRedactedSupport);
                         }
                     });
+                    if !st.saved_profiles.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Saved WireGuard servers").size(13.0).strong().color(pal.text_primary));
+                        ui.add_space(4.0);
+                        let home_cc = st.verified_origin.as_ref().map(|o| o.country_code.as_str());
+                        for prof in &st.saved_profiles {
+                            let is_home = home_cc.is_some_and(|hc| prof.country_code.eq_ignore_ascii_case(hc));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("[{}] {}", prof.country_code, prof.name))
+                                        .monospace()
+                                        .small()
+                                        .color(if prof.active { pal.protected } else { pal.text_primary }),
+                                );
+                                ui.label(RichText::new(&prof.country_name).small().color(pal.text_secondary));
+                                if is_home && st.avoid_home_country {
+                                    ui.label(RichText::new("(Your country - skipped)").small().color(pal.warning));
+                                }
+                                if !prof.active && ui.small_button("Use").clicked() {
+                                    self.send(IpcRequest::SelectSavedProfile { name: prof.name.clone() });
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    self.send(IpcRequest::DeleteSavedProfile { name: prof.name.clone() });
+                                }
+                            });
+                        }
+                    }
                 });
 
             ui.add_space(12.0);
@@ -1820,6 +1866,30 @@ impl App {
                                 RichText::new("Automatically turn on the VPN whenever a protected app opens. Your choice stays saved after restarts.")
                                     .small()
                                     .color(pal.text_secondary),
+                            );
+                        });
+                    });
+                    ui.add_space(12.0);
+
+                    // Avoid My Country
+                    ui.horizontal(|ui| {
+                        let mut avoid = st.avoid_home_country;
+                        if widgets::toggle_switch(ui, &mut avoid, pal).clicked() {
+                            self.send(IpcRequest::SetAvoidHomeCountry { enabled: avoid });
+                        }
+                        let home_txt = st
+                            .verified_origin
+                            .as_ref()
+                            .map(|o| format!("{} ({})", o.country_name, o.country_code))
+                            .unwrap_or_else(|| "the country you live in".into());
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Avoid My Country").strong().color(pal.text_primary));
+                            ui.label(
+                                RichText::new(format!(
+                                    "Skip VPN servers located in {home_txt}. Automatically switches to a saved foreign server or warns you if Free WARP connects locally."
+                                ))
+                                .small()
+                                .color(pal.text_secondary),
                             );
                         });
                     });
@@ -2411,6 +2481,7 @@ impl App {
                     ("Disconnect VPN", "disconnect"),
                     ("Check My IP (Test Connection)", "ip"),
                     ("Toggle Auto-Connect", "autoconnect"),
+                    ("Toggle Avoid My Country", "avoid_country"),
                     ("Toggle Protect Website Lookups (DNS)", "dns"),
                     ("Switch Theme (Dark / Light / High Contrast)", "theme"),
                     ("Open Tools & Status", "tools"),
@@ -2452,6 +2523,11 @@ impl App {
                         "autoconnect" => {
                             if let Some(s) = &st {
                                 self.send(IpcRequest::SetAutoConnect { enabled: !s.auto_connect_enabled });
+                            }
+                        }
+                        "avoid_country" => {
+                            if let Some(s) = &st {
+                                self.send(IpcRequest::SetAvoidHomeCountry { enabled: !s.avoid_home_country });
                             }
                         }
                         "dns" => {

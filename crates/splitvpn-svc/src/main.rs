@@ -17,7 +17,7 @@ use splitvpn_core::rules::{self, AppRules, Settings};
 use splitvpn_core::scheduler::{StutterRing, StutterSample};
 use splitvpn_core::state::{
     AutoConnectController, DataPathState, DesiredEngine, EnforcementState, HandshakeState,
-    OverrideMode, ServiceState,
+    OverrideMode, SavedProfileSummary, ServiceState,
 };
 use splitvpn_core::vault;
 use splitvpn_core::win::{self, wfp::WfpAppBlocker, Address, Divert, WinDivertLib};
@@ -69,7 +69,10 @@ struct ServiceRuntime {
     verified_exit: Option<TraceInfo>,
     verified_origin: Option<TraceInfo>,
     geo_rx: Option<mpsc::Receiver<GeoMsg>>,
+    origin_rx: Option<mpsc::Receiver<Option<TraceInfo>>>,
     last_geo_attempt: Option<Instant>,
+    home_country_conflict: Option<String>,
+    saved_profiles: Vec<(String, WgConfig)>,
     active_apps: Vec<String>,
     grace_remaining: Option<u64>,
     trial: TimedTrialTracker,
@@ -119,7 +122,10 @@ impl ServiceRuntime {
             verified_exit: None,
             verified_origin: None,
             geo_rx: None,
+            origin_rx: None,
             last_geo_attempt: None,
+            home_country_conflict: None,
+            saved_profiles: Vec::new(),
             active_apps: Vec::new(),
             grace_remaining: None,
             trial: TimedTrialTracker::default(),
@@ -147,6 +153,168 @@ impl ServiceRuntime {
         self.user_settings_path().map(|p| p.with_file_name("profile.wg.dpapi"))
     }
 
+    fn user_profiles_dir(&self) -> Option<PathBuf> {
+        let dir = self.user_settings_path()?.with_file_name("profiles");
+        if dir.exists() && win::is_reparse_point(&dir) {
+            return None;
+        }
+        Some(dir)
+    }
+
+    fn sanitize_profile_name(raw: &str) -> Option<String> {
+        let base = PathBuf::from(raw)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cleaned: String = base
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+            .collect();
+        let trimmed = cleaned.trim().to_string();
+        if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains("..") {
+            return None;
+        }
+        Some(trimmed)
+    }
+
+    fn save_named_profile(&mut self, name: &str, text: &str, cfg: WgConfig) -> Result<()> {
+        let safe = Self::sanitize_profile_name(name).context("invalid profile filename")?;
+        if let Some(dir) = self.user_profiles_dir() {
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{safe}.dpapi"));
+            vault::atomic_write_protected(&path, text.as_bytes(), "wg-profile")?;
+        }
+        if let Some(slot) = self.saved_profiles.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&safe)) {
+            slot.1 = cfg;
+        } else if self.saved_profiles.len() < 32 {
+            self.saved_profiles.push((safe, cfg));
+            self.saved_profiles.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+        }
+        Ok(())
+    }
+
+    fn load_saved_profiles(&mut self) {
+        self.saved_profiles.clear();
+        let Some(dir) = self.user_profiles_dir() else { return };
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        for ent in rd.flatten().take(32) {
+            let p = ent.path();
+            if win::is_reparse_point(&p) || !p.is_file() {
+                continue;
+            }
+            let fname = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(name) = fname.strip_suffix(".dpapi") else { continue };
+            if let Ok(Some(mut bytes)) = vault::read_protected(&p, "wg-profile") {
+                if let Ok(text) = std::str::from_utf8(&bytes)
+                    && let Ok(cfg) = WgConfig::parse(text)
+                {
+                    self.saved_profiles.push((name.to_string(), cfg));
+                }
+                vault::zeroize_bytes(&mut bytes);
+            }
+        }
+        self.saved_profiles.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+    }
+
+    fn saved_profile_summaries(&self) -> Vec<SavedProfileSummary> {
+        self.saved_profiles
+            .iter()
+            .map(|(name, _)| {
+                let (cc, cname) = geo::infer_country_from_profile_name(name)
+                    .unwrap_or(("??", "Custom server"));
+                let active = self.settings.use_own_config
+                    && self
+                        .config_name
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(name));
+                SavedProfileSummary {
+                    name: name.clone(),
+                    country_code: cc.into(),
+                    country_name: cname.into(),
+                    active,
+                }
+            })
+            .collect()
+    }
+
+    /// Find a saved `.conf` profile whose inferred country differs from `home_cc`.
+    fn find_foreign_profile(&self, home_cc: &str) -> Option<(String, WgConfig)> {
+        self.saved_profiles
+            .iter()
+            .find(|(name, _)| {
+                geo::infer_country_from_profile_name(name)
+                    .is_some_and(|(cc, _)| !cc.eq_ignore_ascii_case(home_cc))
+            })
+            .or_else(|| {
+                // Fall back to any saved profile not explicitly tagged with home_cc
+                self.saved_profiles.iter().find(|(name, _)| {
+                    geo::infer_country_from_profile_name(name)
+                        .is_none_or(|(cc, _)| !cc.eq_ignore_ascii_case(home_cc))
+                })
+            })
+            .cloned()
+    }
+
+    fn evaluate_home_country_policy(&mut self) {
+        if !self.settings.avoid_home_country {
+            self.home_country_conflict = None;
+            return;
+        }
+        let Some(orig) = self.verified_origin.clone() else {
+            return;
+        };
+        let home_cc = orig.country_code.as_str();
+        let home_name = orig.country_name.as_str();
+
+        // Check whether current active exit (verified live OR inferred from selected .conf) is in home_cc.
+        let live_same = self
+            .verified_exit
+            .as_ref()
+            .is_some_and(|ex| ex.country_code.eq_ignore_ascii_case(home_cc));
+        let conf_same = self.settings.use_own_config
+            && self.config_name.as_deref().is_some_and(|n| {
+                geo::infer_country_from_profile_name(n)
+                    .is_some_and(|(cc, _)| cc.eq_ignore_ascii_case(home_cc))
+            });
+
+        if !live_same && !conf_same {
+            self.home_country_conflict = None;
+            return;
+        }
+
+        // If a saved custom `.conf` profile exists in a different country, switch automatically!
+        if let Some((foreign_name, foreign_cfg)) = self.find_foreign_profile(home_cc) {
+            let already_on_it = self.settings.use_own_config
+                && self
+                    .config_name
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&foreign_name));
+            if !already_on_it {
+                self.settings.use_own_config = true;
+                self.config_name = Some(foreign_name);
+                self.cached_own = Some(foreign_cfg);
+                self.home_country_conflict = None;
+                self.save_user_settings();
+                if self.engine.is_some() {
+                    self.ensure_idle_guard();
+                    self.stop_engine();
+                }
+                return;
+            }
+        }
+
+        self.home_country_conflict = Some(if !self.settings.use_own_config {
+            format!(
+                "Avoid My Country is on, but Free WARP always connects to your nearest server ({home_name}). Import a free WireGuard .conf from another country (such as Netherlands, Germany, or Japan) and SplitVPN will automatically skip {home_name} servers."
+            )
+        } else {
+            let cname = self.config_name.as_deref().unwrap_or("your current .conf");
+            format!(
+                "Avoid My Country is on, but '{cname}' exits in your home country ({home_name}). Import a WireGuard .conf from another country to switch automatically."
+            )
+        });
+    }
+
     fn load_user_settings(&mut self) {
         let Some(path) = self.user_settings_path() else { return };
         if path.exists() && !win::is_reparse_point(&path) {
@@ -155,7 +323,8 @@ impl ServiceRuntime {
                 self.ctrl.apply_startup_preference(self.settings.auto_connect);
             }
         }
-        // Load DPAPI-protected WireGuard profile from service vault (never plaintext on disk).
+        // Load DPAPI-protected WireGuard profile(s) from service vault (never plaintext on disk).
+        self.load_saved_profiles();
         if let Some(vp) = self.user_vault_profile_path()
             && let Ok(Some(mut bytes)) = vault::read_protected(&vp, "wg-profile")
         {
@@ -165,6 +334,14 @@ impl ServiceRuntime {
                 self.cached_own = Some(cfg);
             }
             vault::zeroize_bytes(&mut bytes);
+        }
+        // Kick off one background direct origin check so home country is known before Connect.
+        if self.verified_origin.is_none() && self.origin_rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.origin_rx = Some(rx);
+            let _ = std::thread::Builder::new().name("origin-probe".into()).spawn(move || {
+                let _ = tx.send(geo::fetch_cloudflare_trace(Duration::from_secs(4)).ok());
+            });
         }
     }
 
@@ -186,6 +363,9 @@ impl ServiceRuntime {
         self.owner_sid = None;
         self.cached_own = None;
         self.cached_warp = None;
+        self.saved_profiles.clear();
+        self.home_country_conflict = None;
+        self.origin_rx = None;
         self.active_apps.clear();
         self.trial = TimedTrialTracker::default();
         self.settings = Settings { tunnel_dns: false, warp_tos_accepted: true, auto_connect: true, ..Default::default() };
@@ -439,6 +619,23 @@ impl ServiceRuntime {
             }
         }
 
+        // Poll one-shot startup direct origin probe so home country is known early.
+        if let Some(rx) = &self.origin_rx {
+            match rx.try_recv() {
+                Ok(orig) => {
+                    self.origin_rx = None;
+                    if orig.is_some() {
+                        self.verified_origin = orig;
+                        self.evaluate_home_country_policy();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.origin_rx = None;
+                }
+            }
+        }
+
         // Poll background in-tunnel exit & direct origin trace probe.
         if let Some(rx) = &self.geo_rx {
             match rx.try_recv() {
@@ -451,6 +648,7 @@ impl ServiceRuntime {
                         if origin_info.is_some() {
                             self.verified_origin = origin_info;
                         }
+                        self.evaluate_home_country_policy();
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -611,6 +809,9 @@ impl ServiceRuntime {
             stutter_samples: self.stutter_ring.snapshot(),
             verified_exit: self.verified_exit.clone(),
             verified_origin: self.verified_origin.clone(),
+            avoid_home_country: self.settings.avoid_home_country,
+            home_country_conflict: self.home_country_conflict.clone(),
+            saved_profiles: self.saved_profile_summaries(),
         }
     }
 
@@ -726,13 +927,13 @@ impl ServiceRuntime {
                                     };
                                 }
                             }
+                            let clean_name = config_name
+                                .as_deref()
+                                .and_then(Self::sanitize_profile_name)
+                                .unwrap_or_else(|| "imported.conf".into());
+                            let _ = self.save_named_profile(&clean_name, text, cfg.clone());
                             self.cached_own = Some(cfg);
-                            self.config_name = config_name.map(|n| {
-                                PathBuf::from(n)
-                                    .file_name()
-                                    .map(|f| f.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "imported.conf".into())
-                            });
+                            self.config_name = Some(clean_name);
                         }
                         Err(e) => {
                             return IpcResponse::Error {
@@ -748,6 +949,7 @@ impl ServiceRuntime {
                 self.settings.tunnel_dns = tunnel_dns;
                 self.settings.warp_tos_accepted = warp_tos_accepted || !use_own_config;
                 self.save_user_settings();
+                self.evaluate_home_country_policy();
                 self.ensure_idle_guard();
                 self.stop_engine();
                 self.reconcile(Instant::now());
@@ -879,6 +1081,68 @@ impl ServiceRuntime {
                         &self.settings.voice_priority_apps,
                     );
                 }
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetAvoidHomeCountry { enabled } => {
+                self.settings.avoid_home_country = enabled;
+                self.save_user_settings();
+                self.evaluate_home_country_policy();
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SelectSavedProfile { name } => {
+                let Some(safe) = Self::sanitize_profile_name(&name) else {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "Invalid saved profile name.".into(),
+                    };
+                };
+                let Some((found_name, cfg)) = self
+                    .saved_profiles
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&safe))
+                    .cloned()
+                else {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("Saved profile '{safe}' not found."),
+                    };
+                };
+                self.invalidate_prep();
+                self.last_error = None;
+                self.settings.use_own_config = true;
+                self.config_name = Some(found_name);
+                self.cached_own = Some(cfg);
+                self.save_user_settings();
+                self.evaluate_home_country_policy();
+                self.ensure_idle_guard();
+                self.stop_engine();
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::DeleteSavedProfile { name } => {
+                let Some(safe) = Self::sanitize_profile_name(&name) else {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "Invalid saved profile name.".into(),
+                    };
+                };
+                self.saved_profiles.retain(|(n, _)| !n.eq_ignore_ascii_case(&safe));
+                if let Some(dir) = self.user_profiles_dir() {
+                    let _ = std::fs::remove_file(dir.join(format!("{safe}.dpapi")));
+                }
+                if self.config_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&safe)) {
+                    self.config_name = None;
+                    self.cached_own = None;
+                    if let Some((next_name, next_cfg)) = self.saved_profiles.first().cloned() {
+                        self.config_name = Some(next_name);
+                        self.cached_own = Some(next_cfg);
+                    } else {
+                        self.settings.use_own_config = false;
+                    }
+                    self.save_user_settings();
+                }
+                self.evaluate_home_country_policy();
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::ExportRedactedSupport => {

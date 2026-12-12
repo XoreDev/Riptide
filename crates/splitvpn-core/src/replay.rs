@@ -43,6 +43,8 @@ pub fn build_redacted_replay(
     scrubbed.owner_sid = None;
     scrubbed.verified_exit = None;
     scrubbed.verified_origin = None;
+    scrubbed.home_country_conflict = None;
+    scrubbed.saved_profiles.clear();
     scrubbed.endpoint = scrubbed.endpoint.as_ref().map(|_| "<ENDPOINT_REDACTED>".into());
     scrubbed.tunnel_ip = scrubbed.tunnel_ip.as_ref().map(|_| "<TUNNEL_IP_REDACTED>".into());
     scrubbed.config_name = scrubbed.config_name.as_ref().map(|_| "<CONFIG_NAME_REDACTED>".into());

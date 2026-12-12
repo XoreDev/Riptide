@@ -98,6 +98,15 @@ pub enum IpcRequest {
         app_name: String,
         enabled: bool,
     },
+    SetAvoidHomeCountry {
+        enabled: bool,
+    },
+    SelectSavedProfile {
+        name: String,
+    },
+    DeleteSavedProfile {
+        name: String,
+    },
     ExportRedactedSupport,
     ShutdownService,
 }
@@ -211,6 +220,9 @@ pub fn authorize_request(
         | IpcRequest::CommitTrial
         | IpcRequest::SetLineagePolicy { .. }
         | IpcRequest::SetVoicePriority { .. }
+        | IpcRequest::SetAvoidHomeCountry { .. }
+        | IpcRequest::SelectSavedProfile { .. }
+        | IpcRequest::DeleteSavedProfile { .. }
         | IpcRequest::ExportRedactedSupport
         | IpcRequest::SetOverride { .. }
         | IpcRequest::SetAutoConnect { .. }

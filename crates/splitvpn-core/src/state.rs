@@ -74,6 +74,15 @@ pub enum TrayVisualState {
     Degraded,
 }
 
+/// Summary of a DPAPI-stored custom WireGuard `.conf` profile available for 1-click switching.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProfileSummary {
+    pub name: String,
+    pub country_code: String,
+    pub country_name: String,
+    pub active: bool,
+}
+
 /// Single source of truth served by `splitvpn-svc` over IPC.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -113,6 +122,12 @@ pub struct ServiceState {
     pub verified_exit: Option<TraceInfo>,
     /// Verified direct-ISP geolocation observed outside the tunnel.
     pub verified_origin: Option<TraceInfo>,
+    /// User preference: avoid connecting to servers located in the user's home country.
+    pub avoid_home_country: bool,
+    /// Honest notice when `avoid_home_country` is on but active exit is in the user's home country.
+    pub home_country_conflict: Option<String>,
+    /// Saved WireGuard `.conf` profiles stored encrypted in the user's DPAPI vault.
+    pub saved_profiles: Vec<SavedProfileSummary>,
 }
 
 impl ServiceState {

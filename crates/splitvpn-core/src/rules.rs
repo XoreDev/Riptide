@@ -29,6 +29,9 @@ pub struct Settings {
     /// App executable names given outbound voice priority ahead of bulk uploads (Ticket 9).
     #[serde(default)]
     pub voice_priority_apps: Vec<String>,
+    /// Avoid connecting to VPN servers located in the user's home country.
+    #[serde(default)]
+    pub avoid_home_country: bool,
 }
 
 fn yes() -> bool {

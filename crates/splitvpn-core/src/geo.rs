@@ -345,6 +345,71 @@ pub const ISO_COUNTRIES: &[(&str, &str)] = &[
     ("VN", "Vietnam"), ("YE", "Yemen"), ("ZA", "South Africa"), ("ZM", "Zambia"), ("ZW", "Zimbabwe"),
 ];
 
+/// Infer `(country_code, country_name)` from a WireGuard `.conf` filename
+/// (e.g., `proton-nl-free.conf` -> `("NL", "Netherlands")`).
+pub fn infer_country_from_profile_name(name: &str) -> Option<(&'static str, &'static str)> {
+    let tokens: Vec<String> = name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let has = |keys: &[&str]| tokens.iter().any(|t| keys.iter().any(|k| t == k));
+    if has(&["ae", "uae", "dxb", "dubai", "auh", "abudhabi", "fjr"]) {
+        Some(("AE", "United Arab Emirates"))
+    } else if has(&["nl", "netherlands", "ams", "amsterdam"]) {
+        Some(("NL", "Netherlands"))
+    } else if has(&["de", "germany", "fra", "frankfurt", "ber", "muc"]) {
+        Some(("DE", "Germany"))
+    } else if has(&["us", "usa", "ny", "nyc", "lax", "mia", "ash", "iad", "chi", "ord"]) {
+        Some(("US", "United States"))
+    } else if has(&["uk", "gb", "lon", "london", "lhr", "man"]) {
+        Some(("GB", "United Kingdom"))
+    } else if has(&["jp", "japan", "tok", "tokyo", "nrt", "kix"]) {
+        Some(("JP", "Japan"))
+    } else if has(&["sg", "singapore", "sin"]) {
+        Some(("SG", "Singapore"))
+    } else if has(&["ch", "switzerland", "zrh", "zurich", "gva"]) {
+        Some(("CH", "Switzerland"))
+    } else if has(&["se", "sweden", "sto", "stockholm", "arn"]) {
+        Some(("SE", "Sweden"))
+    } else if has(&["fr", "france", "par", "paris", "cdg", "mrs"]) {
+        Some(("FR", "France"))
+    } else if has(&["ca", "canada", "tor", "toronto", "yyz", "yul", "yvr"]) {
+        Some(("CA", "Canada"))
+    } else if has(&["ro", "romania", "otp", "bucharest"]) {
+        Some(("RO", "Romania"))
+    } else if has(&["pl", "poland", "waw", "warsaw"]) {
+        Some(("PL", "Poland"))
+    } else if has(&["tr", "turkey", "ist", "istanbul"]) {
+        Some(("TR", "Turkey"))
+    } else if has(&["sa", "saudi", "ruh", "riyadh", "jed"]) {
+        Some(("SA", "Saudi Arabia"))
+    } else if has(&["au", "australia", "syd", "sydney", "mel"]) {
+        Some(("AU", "Australia"))
+    } else if has(&["it", "italy", "mxp", "milan", "fco", "rome"]) {
+        Some(("IT", "Italy"))
+    } else if has(&["es", "spain", "mad", "madrid", "bcn"]) {
+        Some(("ES", "Spain"))
+    } else if has(&["in", "india", "bom", "mumbai", "del", "blr"]) {
+        Some(("IN", "India"))
+    } else if has(&["kr", "korea", "icn", "seoul"]) {
+        Some(("KR", "South Korea"))
+    } else if has(&["br", "brazil", "gru", "saopaulo"]) {
+        Some(("BR", "Brazil"))
+    } else if has(&["no", "norway", "osl", "oslo"]) {
+        Some(("NO", "Norway"))
+    } else if has(&["fi", "finland", "hel", "helsinki"]) {
+        Some(("FI", "Finland"))
+    } else if has(&["ie", "ireland", "dub", "dublin"]) {
+        Some(("IE", "Ireland"))
+    } else if has(&["at", "austria", "vie", "vienna"]) {
+        Some(("AT", "Austria"))
+    } else {
+        None
+    }
+}
+
 /// Convenience validation helper ensuring parsed IP strings are sane and display-safe.
 pub fn sanitize_ip(raw: &str) -> Result<String> {
     let s = raw.trim();
@@ -387,5 +452,14 @@ mod tests {
     fn haversine_computes_accurate_dubai_to_frankfurt_distance() {
         let d = haversine_km((25.25, 55.36), (50.11, 8.68));
         assert!((4700..=5000).contains(&d), "expected ~4845 km, got {d}");
+    }
+
+    #[test]
+    fn infers_country_from_common_wireguard_profile_names() {
+        assert_eq!(infer_country_from_profile_name("uae-dubai-01.conf"), Some(("AE", "United Arab Emirates")));
+        assert_eq!(infer_country_from_profile_name("proton-free-nl.conf"), Some(("NL", "Netherlands")));
+        assert_eq!(infer_country_from_profile_name("de-fra-wg.conf"), Some(("DE", "Germany")));
+        assert_eq!(infer_country_from_profile_name("mullvad-jp-tok.conf"), Some(("JP", "Japan")));
+        assert_eq!(infer_country_from_profile_name("my-home-vpn.conf"), None);
     }
 }
