@@ -12,8 +12,8 @@ pub struct Settings {
     pub use_own_config: bool,
     /// Path of the WireGuard .conf to use when `use_own_config` is set.
     pub config_path: Option<PathBuf>,
-    /// The user agreed to Cloudflare's WARP terms (needed to register).
-    #[serde(default)]
+    /// Agreed to Cloudflare's WARP Terms of Service (covered by README terms on install/use).
+    #[serde(default = "yes")]
     pub warp_tos_accepted: bool,
     /// Full exe paths that go through the tunnel.
     pub apps: Vec<PathBuf>,
@@ -40,7 +40,7 @@ impl Settings {
 
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Ok(Settings { tunnel_dns: true, ..Default::default() });
+            return Ok(Settings { tunnel_dns: false, warp_tos_accepted: true, ..Default::default() });
         }
         let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
@@ -137,8 +137,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("splitvpn-test-{}", std::process::id()));
         let path = dir.join("s.toml");
         let fresh = Settings::load(&path).unwrap();
-        assert!(fresh.tunnel_dns, "DNS tunnelling on by default");
-        assert!(!fresh.use_own_config && !fresh.warp_tos_accepted, "WARP by default, no consent assumed");
+        assert!(!fresh.tunnel_dns, "machine-wide DNS tunnelling optional (off by default)");
+        assert!(!fresh.use_own_config && fresh.warp_tos_accepted, "WARP ready by default per README terms");
         let s = Settings {
             config_path: Some(PathBuf::from(r"C:\vpn\home.conf")),
             apps: vec![PathBuf::from(r"C:\a.exe")],

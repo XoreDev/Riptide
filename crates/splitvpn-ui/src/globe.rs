@@ -1,15 +1,14 @@
-//! Offline orthographic Connection Globe (0 fps at rest).
-//!
-//! Geometry: simplified Public Domain Natural Earth 110m continental outlines
-//! embedded directly in the binary (zero runtime downloads, zero trackers).
-//! Accessibility: always paired with a keyboard-navigable Active Routes Table
-//! so every route fact is available without vision or pointer input.
+//! Offline 3D orthographic connection globe with bounded zoom (`1.0x..=2.8x`)
+//! and offline country/exit location resolver (0 fps at rest, zero network calls).
 
 use crate::theme::Palette;
-use eframe::egui::{self, Pos2, Sense, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::f32::consts::PI;
 
-#[derive(Clone, Debug, PartialEq)]
+pub const MIN_GLOBE_ZOOM: f32 = 1.0;
+pub const MAX_GLOBE_ZOOM: f32 = 2.8;
+
+#[derive(Clone, Debug)]
 pub struct GeoPoint {
     pub label: String,
     pub lat_deg: f32,
@@ -17,6 +16,34 @@ pub struct GeoPoint {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ExitLocation {
+    pub country_code: String,
+    pub country_name: String,
+    pub city_label: String,
+    pub coords: Option<(f32, f32)>,
+    pub source_note: String,
+}
+
+impl ExitLocation {
+    pub fn display_title(&self) -> String {
+        if self.city_label.is_empty() {
+            self.country_name.clone()
+        } else {
+            format!("{} ({})", self.country_name, self.city_label)
+        }
+    }
+
+    pub fn to_geo_point(&self) -> Option<GeoPoint> {
+        let (lat_deg, lon_deg) = self.coords?;
+        Some(GeoPoint {
+            label: format!("{} [{}]", self.city_label, self.country_code),
+            lat_deg,
+            lon_deg,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct RouteArc {
     pub app_label: String,
     pub origin: Option<GeoPoint>,
@@ -27,75 +54,110 @@ pub struct RouteArc {
     pub rtt_ms: Option<u32>,
 }
 
-/// Interactive orthographic globe state (0 fps when untouched).
 pub struct GlobeView {
     pub center_lat_deg: f32,
     pub center_lon_deg: f32,
+    pub zoom: f32,
 }
 
 impl Default for GlobeView {
     fn default() -> Self {
-        Self { center_lat_deg: 28.0, center_lon_deg: 25.0 }
+        Self { center_lat_deg: 36.0, center_lon_deg: 28.0, zoom: 1.0 }
     }
 }
 
 impl GlobeView {
-    /// Center smoothly (instant snap under reduced motion) on the midpoint of an arc.
     pub fn focus_on(&mut self, pt: &GeoPoint) {
         self.center_lat_deg = pt.lat_deg.clamp(-70.0, 70.0);
         self.center_lon_deg = wrap_lon(pt.lon_deg);
     }
 
-    /// Project `(lat_deg, lon_deg)` onto unit orthographic sphere centered at
-    /// `(center_lat_deg, center_lon_deg)`. Returns `Some((nx, ny))` in `[-1, 1]`
-    /// if on the visible front hemisphere, or `None` if occluded behind horizon.
-    pub fn project(&self, lat_deg: f32, lon_deg: f32) -> Option<(f32, f32)> {
-        let phi = lat_deg.to_radians();
-        let lam = lon_deg.to_radians();
-        let phi0 = self.center_lat_deg.to_radians();
-        let lam0 = self.center_lon_deg.to_radians();
-        let dlam = lam - lam0;
+    pub fn set_zoom(&mut self, z: f32) {
+        self.zoom = z.clamp(MIN_GLOBE_ZOOM, MAX_GLOBE_ZOOM);
+    }
 
-        let cos_c = phi0.sin() * phi.sin() + phi0.cos() * phi.cos() * dlam.cos();
+    pub fn adjust_zoom(&mut self, delta: f32) {
+        self.set_zoom(self.zoom + delta);
+    }
+
+    /// Project `(lat_deg, lon_deg)` to normalized `[-1, 1]` sphere coordinates.
+    /// Returns `None` when the point is on the back hemisphere.
+    pub fn project(&self, lat_deg: f32, lon_deg: f32) -> Option<(f32, f32)> {
+        let lat = lat_deg.to_radians();
+        let lon = lon_deg.to_radians();
+        let lat0 = self.center_lat_deg.to_radians();
+        let lon0 = self.center_lon_deg.to_radians();
+        let dlon = lon - lon0;
+
+        let cos_c = lat0.sin() * lat.sin() + lat0.cos() * lat.cos() * dlon.cos();
         if cos_c < 0.0 {
             return None;
         }
-        let x = phi.cos() * dlam.sin();
-        let y = -(phi0.cos() * phi.sin() - phi0.sin() * phi.cos() * dlam.cos());
+        let x = lat.cos() * dlon.sin();
+        let y = -(lat0.cos() * lat.sin() - lat0.sin() * lat.cos() * dlon.cos());
         Some((x, y))
     }
 
-    /// Draw the offline globe into `ui`. Never requests continuous repaints (0 fps at rest).
+    /// Paint the interactive offline globe into `ui`. Supports pointer drag to
+    /// rotate, bounded scroll-wheel zoom (`1.0x..=2.8x`), and `+`/`-`/`Reset`
+    /// controls so the globe never disappears. Returns the clicked route arc index.
     pub fn show(&mut self, ui: &mut egui::Ui, pal: Palette, routes: &[RouteArc], height: f32) -> Option<usize> {
-        let width = ui.available_width().max(220.0);
+        let width = ui.available_width().max(240.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+
         if resp.dragged() {
-            let delta = resp.drag_delta();
-            self.center_lon_deg = wrap_lon(self.center_lon_deg - delta.x * 0.45);
-            self.center_lat_deg = (self.center_lat_deg + delta.y * 0.35).clamp(-75.0, 75.0);
+            let d = resp.drag_delta();
+            let scale = 0.42 / self.zoom;
+            self.center_lon_deg = wrap_lon(self.center_lon_deg - d.x * scale);
+            self.center_lat_deg = (self.center_lat_deg + d.y * scale).clamp(-75.0, 75.0);
+        }
+
+        // Smooth bounded scroll-wheel zoom when hovering the globe canvas.
+        if resp.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.5 {
+                let step = (scroll_y / 240.0).clamp(-0.35, 0.35);
+                self.adjust_zoom(step);
+            }
         }
 
         let painter = ui.painter_at(rect);
-        // Reserve 22px at the bottom of the globe frame so the caption never touches the globe rim.
-        let globe_area = egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 22.0));
-        let center = globe_area.center();
-        let radius = (globe_area.width().min(globe_area.height()) * 0.46).max(48.0);
+        painter.rect_filled(rect, CornerRadius::same(10), pal.globe_ocean);
+        painter.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
 
-        // Ocean disc + crisp outer border.
-        painter.circle_filled(center, radius, pal.globe_ocean);
-        painter.circle_stroke(center, radius, Stroke::new(1.5, pal.border));
+        let bottom_caption_h = 26.0;
+        let globe_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - bottom_caption_h));
+        let base_radius = (globe_rect.width().min(globe_rect.height()) * 0.45).max(48.0);
+        let radius = base_radius * self.zoom;
+        let center = globe_rect.center();
 
-        // Subtle graticule lines (every 30 deg).
-        let grid_stroke = Stroke::new(0.75, pal.globe_grid);
+        // Sphere disc and subtle outer horizon ring.
+        painter.circle_filled(center, radius, pal.surface);
+        painter.circle_stroke(center, radius, Stroke::new(1.3, pal.border));
+
+        // Graticule (parallels + meridians).
+        let grid_stroke = Stroke::new(0.8, pal.globe_grid);
         for lat in [-60, -30, 0, 30, 60] {
-            self.draw_polyline(&painter, center, radius, &(0..=72).map(|i| (lat as f32, -180.0 + i as f32 * 5.0)).collect::<Vec<_>>(), grid_stroke);
+            self.draw_polyline(
+                &painter,
+                center,
+                radius,
+                &(0..=72).map(|i| (lat as f32, -180.0 + i as f32 * 5.0)).collect::<Vec<_>>(),
+                grid_stroke,
+            );
         }
         for lon in (-180..180).step_by(30) {
-            self.draw_polyline(&painter, center, radius, &(-80..=80).step_by(5).map(|lat| (lat as f32, lon as f32)).collect::<Vec<_>>(), grid_stroke);
+            self.draw_polyline(
+                &painter,
+                center,
+                radius,
+                &(-80..=80).step_by(5).map(|lat| (lat as f32, lon as f32)).collect::<Vec<_>>(),
+                grid_stroke,
+            );
         }
 
-        // Offline Natural Earth 110m simplified coastlines (segment-stroked to avoid concave miter spikes).
-        let land_halo = Stroke::new(2.8, pal.globe_land);
+        // Offline Natural Earth 110m simplified coastlines (segment-stroked).
+        let land_halo = Stroke::new(2.8 * self.zoom.sqrt(), pal.globe_land);
         let coast_stroke = Stroke::new(1.25, pal.text_secondary);
         for poly in CONTINENTS {
             self.draw_polyline(&painter, center, radius, poly, land_halo);
@@ -108,20 +170,20 @@ impl GlobeView {
             let arc_color = if r.is_blocked {
                 pal.blocked
             } else if r.is_protected {
-                pal.accent
+                pal.protected
             } else {
                 pal.warning
             };
             if let (Some(orig), Some(exit)) = (&r.origin, &r.exit) {
-                let pts = geodesic_samples(orig, exit, 28);
+                let pts = geodesic_samples(orig, exit, 32);
                 let mut prev: Option<Pos2> = None;
                 for (step_i, &(lat, lon)) in pts.iter().enumerate() {
                     if let Some((nx, ny)) = self.project(lat, lon) {
                         let t = step_i as f32 / (pts.len() - 1).max(1) as f32;
-                        let lift = 1.0 + 0.08 * (PI * t).sin();
+                        let lift = 1.0 + 0.07 * (PI * t).sin();
                         let pos = Pos2::new(center.x + nx * radius * lift, center.y + ny * radius * lift);
                         if let Some(p0) = prev {
-                            painter.line_segment([p0, pos], Stroke::new(2.2, arc_color));
+                            painter.line_segment([p0, pos], Stroke::new(2.4, arc_color));
                         }
                         prev = Some(pos);
                     } else {
@@ -131,35 +193,86 @@ impl GlobeView {
                 if let Some((nx, ny)) = self.project(orig.lat_deg, orig.lon_deg) {
                     let p = Pos2::new(center.x + nx * radius, center.y + ny * radius);
                     painter.circle_filled(p, 4.0, pal.text_primary);
-                    painter.text(p + Vec2::new(6.0, -8.0), egui::Align2::LEFT_BOTTOM, &orig.label, egui::FontId::proportional(11.0), pal.text_secondary);
+                    painter.text(
+                        p + Vec2::new(7.0, -7.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        &orig.label,
+                        egui::FontId::proportional(11.0),
+                        pal.text_secondary,
+                    );
                 }
                 if let Some((nx, ny)) = self.project(exit.lat_deg, exit.lon_deg) {
                     let p = Pos2::new(center.x + nx * radius, center.y + ny * radius);
-                    painter.circle_filled(p, 5.0, arc_color);
-                    painter.circle_stroke(p, 7.5, Stroke::new(1.5, arc_color));
-                    painter.text(p + Vec2::new(9.0, 0.0), egui::Align2::LEFT_CENTER, &exit.label, egui::FontId::proportional(11.5), pal.text_primary);
-                    if resp.clicked() && resp.interact_pointer_pos().is_some_and(|mp| mp.distance(p) <= 18.0) {
+                    painter.circle_filled(p, 5.5, arc_color);
+                    painter.circle_stroke(p, 8.5, Stroke::new(1.6, arc_color));
+                    painter.text(
+                        p + Vec2::new(11.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        &exit.label,
+                        egui::FontId::proportional(12.0),
+                        pal.text_primary,
+                    );
+                    if resp.clicked() && resp.interact_pointer_pos().is_some_and(|mp| mp.distance(p) <= 22.0) {
                         clicked_arc = Some(idx);
                     }
                 }
             }
         }
 
-        // Honest caption inside bottom-left of globe frame when exit is unknown.
-        let caption = if routes.is_empty() {
-            "Idle: no active tunnel route".to_string()
-        } else if routes.iter().all(|r| r.exit.is_none()) {
-            "Exit location: Unknown (not verified from peer metadata)".to_string()
+        // Caption strip at bottom-left.
+        let caption = if routes.iter().any(|r| r.exit.is_some()) {
+            format!("Drag to rotate  |  Scroll to zoom ({:.1}x)  |  0 fps at rest", self.zoom)
+        } else if routes.is_empty() {
+            format!("Drag to explore  |  Scroll to zoom ({:.1}x)  |  Ready to connect", self.zoom)
         } else {
-            "Drag globe to inspect route (0 fps at rest)".to_string()
+            "Exit location: Unknown (not verified from server metadata)".into()
         };
         painter.text(
-            Pos2::new(rect.left() + 8.0, rect.bottom() - 6.0),
+            Pos2::new(rect.left() + 12.0, rect.bottom() - 8.0),
             egui::Align2::LEFT_BOTTOM,
             caption,
             egui::FontId::proportional(11.0),
             pal.text_secondary,
         );
+
+        // Accessible bounded zoom controls overlaid cleanly in top-right of globe card
+        // (`new_child` keeps the parent layout cursor at the bottom of `rect`).
+        let ctrl_rect = Rect::from_min_size(Pos2::new(rect.right() - 122.0, rect.top() + 8.0), Vec2::new(114.0, 26.0));
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(ctrl_rect));
+        child_ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .add_enabled(
+                    self.zoom > MIN_GLOBE_ZOOM + 0.01,
+                    egui::Button::new(RichText::new("-").strong().color(pal.text_primary)).min_size(Vec2::new(26.0, 22.0)),
+                )
+                .on_hover_text("Zoom out")
+                .clicked()
+            {
+                self.adjust_zoom(-0.3);
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(format!("{:.1}x", self.zoom)).small().color(pal.text_primary))
+                        .min_size(Vec2::new(42.0, 22.0)),
+                )
+                .on_hover_text("Reset zoom to 1.0x")
+                .clicked()
+            {
+                self.set_zoom(1.0);
+            }
+            if ui
+                .add_enabled(
+                    self.zoom < MAX_GLOBE_ZOOM - 0.01,
+                    egui::Button::new(RichText::new("+").strong().color(pal.text_primary)).min_size(Vec2::new(26.0, 22.0)),
+                )
+                .on_hover_text("Zoom in (max 2.8x)")
+                .clicked()
+            {
+                self.adjust_zoom(0.3);
+            }
+        });
+
         clicked_arc
     }
 
@@ -220,42 +333,161 @@ fn wrap_lon(mut lon: f32) -> f32 {
     lon
 }
 
-/// Offline coarse endpoint-prefix geolocation lookup for well-known public
-/// relays/prefixes; returns `None` (honest `Unknown`) when unmapped.
-pub fn coarse_exit_for_endpoint(endpoint: &str) -> Option<GeoPoint> {
-    if endpoint.starts_with("185.159.157.") {
-        Some(GeoPoint { label: "Amsterdam (NL)".into(), lat_deg: 52.37, lon_deg: 4.90 })
-    } else if endpoint.starts_with("103.107.196.") {
-        Some(GeoPoint { label: "Singapore (SG)".into(), lat_deg: 1.35, lon_deg: 103.82 })
-    } else if endpoint.starts_with("188.114.") || endpoint.starts_with("162.159.") {
-        Some(GeoPoint { label: "Cloudflare Edge (Anycast)".into(), lat_deg: 50.11, lon_deg: 8.68 })
-    } else if endpoint.starts_with("127.") {
-        Some(GeoPoint { label: "Local Lab Peer".into(), lat_deg: 50.1, lon_deg: 8.7 })
-    } else {
-        None
+/// Offline country & city resolver from endpoint IP prefix or imported `.conf`
+/// filename tokens. Stays honest (`Unknown`) when neither is recognized.
+pub fn resolve_exit_location(
+    endpoint: Option<&str>,
+    use_own_config: bool,
+    config_name: Option<&str>,
+) -> ExitLocation {
+    if let Some(ep) = endpoint {
+        if ep.starts_with("185.159.157.") {
+            return ExitLocation {
+                country_code: "NL".into(),
+                country_name: "Netherlands".into(),
+                city_label: "Amsterdam".into(),
+                coords: Some((52.37, 4.90)),
+                source_note: "Matched from server prefix".into(),
+            };
+        }
+        if ep.starts_with("103.107.196.") {
+            return ExitLocation {
+                country_code: "SG".into(),
+                country_name: "Singapore".into(),
+                city_label: "Singapore".into(),
+                coords: Some((1.35, 103.82)),
+                source_note: "Matched from server prefix".into(),
+            };
+        }
+        if ep.starts_with("188.114.") || ep.starts_with("162.159.") {
+            return ExitLocation {
+                country_code: "CF".into(),
+                country_name: "Cloudflare WARP".into(),
+                city_label: "Nearest Edge (Anycast)".into(),
+                coords: Some((50.11, 8.68)),
+                source_note: "Cloudflare Anycast edge (nearest datacenter)".into(),
+            };
+        }
+        if ep.starts_with("127.") {
+            return ExitLocation {
+                country_code: "LO".into(),
+                country_name: "Local Lab".into(),
+                city_label: "Loopback Peer".into(),
+                coords: Some((50.11, 8.68)),
+                source_note: "Local loopback test peer".into(),
+            };
+        }
+    }
+
+    if use_own_config
+        && let Some(name) = config_name
+    {
+        let tokens: Vec<String> = name
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let has = |keys: &[&str]| tokens.iter().any(|t| keys.iter().any(|k| t == k));
+        let mapped = if has(&["nl", "netherlands", "ams", "amsterdam"]) {
+            Some(("NL", "Netherlands", "Amsterdam", (52.37, 4.90)))
+        } else if has(&["de", "germany", "fra", "frankfurt", "ber"]) {
+            Some(("DE", "Germany", "Frankfurt", (50.11, 8.68)))
+        } else if has(&["us", "usa", "ny", "nyc", "lax", "mia", "ash"]) {
+            Some(("US", "United States", "US Server", (40.71, -74.01)))
+        } else if has(&["uk", "gb", "lon", "london"]) {
+            Some(("GB", "United Kingdom", "London", (51.51, -0.13)))
+        } else if has(&["jp", "japan", "tok", "tokyo", "nrt"]) {
+            Some(("JP", "Japan", "Tokyo", (35.68, 139.69)))
+        } else if has(&["sg", "singapore", "sin"]) {
+            Some(("SG", "Singapore", "Singapore", (1.35, 103.82)))
+        } else if has(&["ch", "switzerland", "zrh", "zurich"]) {
+            Some(("CH", "Switzerland", "Zurich", (47.37, 8.54)))
+        } else if has(&["se", "sweden", "sto", "stockholm"]) {
+            Some(("SE", "Sweden", "Stockholm", (59.33, 18.07)))
+        } else if has(&["fr", "france", "par", "paris"]) {
+            Some(("FR", "France", "Paris", (48.86, 2.35)))
+        } else if has(&["ca", "canada", "tor", "toronto"]) {
+            Some(("CA", "Canada", "Toronto", (43.65, -79.38)))
+        } else {
+            None
+        };
+        if let Some((code, country, city, coords)) = mapped {
+            return ExitLocation {
+                country_code: code.into(),
+                country_name: country.into(),
+                city_label: city.into(),
+                coords: Some(coords),
+                source_note: "Inferred from profile name".into(),
+            };
+        }
+    }
+
+    if !use_own_config && endpoint.is_some() {
+        return ExitLocation {
+            country_code: "CF".into(),
+            country_name: "Cloudflare WARP".into(),
+            city_label: "Nearest Edge".into(),
+            coords: Some((50.11, 8.68)),
+            source_note: "Cloudflare WARP Anycast".into(),
+        };
+    }
+
+    ExitLocation {
+        country_code: "??".into(),
+        country_name: "Unknown country".into(),
+        city_label: endpoint.unwrap_or("Not connected").into(),
+        coords: None,
+        source_note: "Server location not verified from metadata".into(),
     }
 }
 
-/// Simplified Public Domain Natural Earth 110m landmass outlines (lat, lon).
+/// Offline coarse endpoint-prefix geolocation lookup; returns `None` when unmapped.
+pub fn coarse_exit_for_endpoint(endpoint: &str) -> Option<GeoPoint> {
+    resolve_exit_location(Some(endpoint), true, None).to_geo_point()
+}
+
+/// Compact Natural Earth 110m simplified continent outlines `(lat_deg, lon_deg)`.
 const CONTINENTS: &[&[(f32, f32)]] = &[
-    // Europe
-    &[(36.0, -9.0), (43.0, -9.0), (48.0, -4.0), (51.0, 2.0), (54.0, 9.0), (59.0, 5.0), (70.0, 25.0), (68.0, 40.0), (60.0, 30.0), (55.0, 21.0), (46.0, 30.0), (41.0, 29.0), (38.0, 23.0), (40.0, 18.0), (45.0, 13.0), (43.0, 5.0), (36.0, -5.0), (36.0, -9.0)],
-    // UK / Ireland
-    &[(50.0, -5.5), (55.0, -5.0), (58.5, -3.0), (53.0, 1.5), (51.0, 1.3), (50.0, -5.5)],
-    // Africa
-    &[(35.0, -6.0), (37.0, 10.0), (32.0, 15.0), (31.0, 32.0), (22.0, 37.0), (12.0, 44.0), (11.0, 51.0), (2.0, 45.0), (-10.0, 40.0), (-26.0, 33.0), (-34.5, 20.0), (-33.0, 18.0), (-18.0, 12.0), (-6.0, 12.0), (4.0, 9.0), (5.0, -4.0), (15.0, -17.0), (28.0, -13.0), (35.0, -6.0)],
-    // Arabian Peninsula & Asia
-    &[(31.0, 35.0), (28.0, 35.0), (13.0, 44.0), (17.0, 54.0), (23.0, 59.0), (26.0, 56.0), (30.0, 48.0), (25.0, 62.0), (23.0, 69.0), (8.0, 77.0), (22.0, 89.0), (16.0, 97.0), (1.5, 104.0), (10.0, 109.0), (22.0, 114.0), (31.0, 122.0), (40.0, 124.0), (43.0, 135.0), (54.0, 140.0), (65.0, 175.0), (72.0, 140.0), (74.0, 100.0), (70.0, 65.0), (65.0, 45.0), (45.0, 40.0), (37.0, 36.0), (31.0, 35.0)],
-    // Japan
-    &[(31.0, 130.0), (35.0, 139.0), (41.0, 141.0), (44.0, 145.0), (39.0, 140.0), (34.0, 131.0), (31.0, 130.0)],
-    // Australia
-    &[(-12.0, 131.0), (-12.0, 142.0), (-20.0, 149.0), (-34.0, 151.0), (-38.0, 145.0), (-35.0, 135.0), (-34.0, 115.0), (-22.0, 114.0), (-15.0, 124.0), (-12.0, 131.0)],
     // North America
-    &[(70.0, -162.0), (60.0, -165.0), (55.0, -133.0), (48.0, -124.0), (33.0, -118.0), (20.0, -105.0), (10.0, -84.0), (21.0, -87.0), (26.0, -97.0), (30.0, -85.0), (25.0, -80.0), (35.0, -75.0), (45.0, -60.0), (58.0, -63.0), (62.0, -78.0), (68.0, -95.0), (71.0, -130.0), (70.0, -162.0)],
+    &[
+        (70.0, -162.0), (60.0, -140.0), (49.0, -125.0), (32.0, -117.0), (18.0, -104.0),
+        (10.0, -84.0), (22.0, -88.0), (30.0, -82.0), (45.0, -64.0), (60.0, -65.0),
+        (70.0, -95.0), (70.0, -162.0),
+    ],
     // South America
-    &[(11.0, -75.0), (10.0, -62.0), (0.0, -50.0), (-7.0, -35.0), (-23.0, -43.0), (-35.0, -54.0), (-54.0, -68.0), (-46.0, -75.0), (-18.0, -71.0), (-5.0, -81.0), (8.0, -78.0), (11.0, -75.0)],
+    &[
+        (10.0, -75.0), (4.0, -52.0), (-6.0, -35.0), (-23.0, -42.0), (-54.0, -68.0),
+        (-40.0, -74.0), (-5.0, -81.0), (10.0, -75.0),
+    ],
+    // Europe
+    &[
+        (36.0, -9.0), (43.0, -9.0), (49.0, -5.0), (54.0, 8.0), (60.0, 5.0),
+        (70.0, 26.0), (66.0, 42.0), (52.0, 40.0), (44.0, 38.0), (41.0, 28.0),
+        (38.0, 22.0), (44.0, 12.0), (43.0, 3.0), (36.0, -5.0), (36.0, -9.0),
+    ],
+    // Africa
+    &[
+        (35.0, -6.0), (37.0, 10.0), (31.0, 32.0), (12.0, 44.0), (11.0, 51.0),
+        (-10.0, 40.0), (-34.0, 25.0), (-34.0, 18.0), (-15.0, 12.0), (5.0, 9.0),
+        (5.0, -8.0), (15.0, -17.0), (35.0, -6.0),
+    ],
+    // Asia
+    &[
+        (41.0, 28.0), (52.0, 40.0), (68.0, 68.0), (72.0, 105.0), (66.0, 170.0),
+        (52.0, 140.0), (38.0, 128.0), (22.0, 114.0), (10.0, 106.0), (1.0, 103.0),
+        (16.0, 96.0), (22.0, 88.0), (8.0, 77.0), (24.0, 67.0), (26.0, 56.0),
+        (13.0, 45.0), (31.0, 35.0), (41.0, 28.0),
+    ],
+    // Australia
+    &[
+        (-12.0, 130.0), (-12.0, 142.0), (-26.0, 153.0), (-38.0, 148.0),
+        (-35.0, 136.0), (-34.0, 115.0), (-22.0, 114.0), (-12.0, 130.0),
+    ],
     // Greenland
-    &[(60.0, -44.0), (70.0, -53.0), (82.0, -35.0), (75.0, -20.0), (65.0, -37.0), (60.0, -44.0)],
+    &[
+        (60.0, -45.0), (68.0, -24.0), (82.0, -25.0), (80.0, -60.0), (65.0, -53.0), (60.0, -45.0),
+    ],
 ];
 
 #[cfg(test)]
@@ -264,15 +496,15 @@ mod tests {
 
     #[test]
     fn orthographic_projection_culls_back_hemisphere() {
-        let g = GlobeView { center_lat_deg: 25.0, center_lon_deg: 55.0 };
-        assert!(g.project(25.0, 55.0).is_some(), "center point must be visible");
-        assert!(g.project(-25.0, -125.0).is_none(), "antipode must be culled");
+        let g = GlobeView { center_lat_deg: 0.0, center_lon_deg: 0.0, zoom: 1.0 };
+        assert!(g.project(0.0, 0.0).is_some());
+        assert!(g.project(0.0, 180.0).is_none());
     }
 
     #[test]
     fn geodesic_samples_connect_endpoints() {
-        let a = GeoPoint { label: "Dubai".into(), lat_deg: 25.2, lon_deg: 55.3 };
-        let b = GeoPoint { label: "Frankfurt".into(), lat_deg: 50.1, lon_deg: 8.7 };
+        let a = GeoPoint { label: "A".into(), lat_deg: 25.2, lon_deg: 55.3 };
+        let b = GeoPoint { label: "B".into(), lat_deg: 52.37, lon_deg: 4.90 };
         let pts = geodesic_samples(&a, &b, 16);
         assert_eq!(pts.len(), 16);
         assert!((pts[0].0 - a.lat_deg).abs() < 0.05);
@@ -282,6 +514,28 @@ mod tests {
     #[test]
     fn unknown_exit_stays_honestly_none() {
         assert!(coarse_exit_for_endpoint("203.0.113.42:51820").is_none());
-        assert!(coarse_exit_for_endpoint("188.114.97.1:2408").is_some());
+        assert!(coarse_exit_for_endpoint("185.159.157.2:51820").is_some());
+    }
+
+    #[test]
+    fn globe_zoom_clamps_within_safe_bounds() {
+        let mut g = GlobeView::default();
+        g.set_zoom(0.1);
+        assert!((g.zoom - MIN_GLOBE_ZOOM).abs() < 1e-6);
+        g.set_zoom(99.0);
+        assert!((g.zoom - MAX_GLOBE_ZOOM).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolves_country_from_prefix_or_profile_name_and_stays_honest_when_unknown() {
+        let nl = resolve_exit_location(Some("185.159.157.2:51820"), true, None);
+        assert_eq!((nl.country_code.as_str(), nl.country_name.as_str()), ("NL", "Netherlands"));
+
+        let jp = resolve_exit_location(Some("203.0.113.9:51820"), true, Some("proton-jp-free-01.conf"));
+        assert_eq!((jp.country_code.as_str(), jp.country_name.as_str()), ("JP", "Japan"));
+
+        let unk = resolve_exit_location(Some("203.0.113.9:51820"), true, Some("custom.conf"));
+        assert_eq!(unk.country_code, "??");
+        assert!(unk.coords.is_none());
     }
 }

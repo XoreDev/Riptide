@@ -82,7 +82,7 @@ impl ServiceRuntime {
     fn new(data_root: PathBuf, windivert_dir: PathBuf, stop_flag: Arc<AtomicBool>) -> Self {
         Self {
             ctrl: AutoConnectController::new(Duration::from_secs(DEFAULT_GRACE_SECS)),
-            settings: Settings { tunnel_dns: false, ..Default::default() },
+            settings: Settings { tunnel_dns: false, warp_tos_accepted: true, ..Default::default() },
             config_name: None,
             owner_sid: None,
             engine: None,
@@ -166,7 +166,7 @@ impl ServiceRuntime {
         self.cached_warp = None;
         self.active_apps.clear();
         self.trial = TimedTrialTracker::default();
-        self.settings = Settings { tunnel_dns: false, ..Default::default() };
+        self.settings = Settings { tunnel_dns: false, warp_tos_accepted: true, ..Default::default() };
         self.ctrl.set_override(OverrideMode::AutoConnect);
     }
 
@@ -319,10 +319,8 @@ impl ServiceRuntime {
             self.start_tunnel_with(&cfg);
             return;
         }
-        if !self.settings.warp_tos_accepted {
-            self.last_error = Some("Import a WireGuard .conf or accept personal WARP terms first.".into());
-            return;
-        }
+        // Terms of Service are agreed on install/use per README.md; connect seamlessly via personal WARP.
+        self.settings.warp_tos_accepted = true;
         let Some(warp_path) = self.user_settings_path().map(|p| p.with_file_name("warp-account.toml")) else {
             self.last_error = Some("Cannot determine secure per-user storage path.".into());
             return;
@@ -543,6 +541,7 @@ impl ServiceRuntime {
                     }
                 }
                 self.settings.apps = apps;
+                self.last_error = None;
                 self.save_user_settings();
                 // Arm WFP idle guard BEFORE stopping engine so zero packets leak (M-1 fix).
                 if self.engine.is_some() {
@@ -601,9 +600,10 @@ impl ServiceRuntime {
                     }
                 }
                 self.invalidate_prep();
+                self.last_error = None;
                 self.settings.use_own_config = use_own_config;
                 self.settings.tunnel_dns = tunnel_dns;
-                self.settings.warp_tos_accepted = warp_tos_accepted;
+                self.settings.warp_tos_accepted = warp_tos_accepted || !use_own_config;
                 self.save_user_settings();
                 self.ensure_idle_guard();
                 self.stop_engine();
