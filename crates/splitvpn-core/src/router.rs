@@ -220,6 +220,15 @@ impl Router {
         self.flows.sweep(now);
         self.v6_cache.retain(|_, (_, t)| now.saturating_duration_since(*t) < V6_TTL);
     }
+
+    /// Bounded incremental sweep (S4) for timer ticks without O(N) lock hitches.
+    pub fn sweep_incremental(&mut self, now: Instant, budget: usize) -> usize {
+        let removed = self.flows.sweep_budget(now, budget);
+        if !self.v6_cache.is_empty() {
+            self.v6_cache.retain(|_, (_, t)| now.saturating_duration_since(*t) < V6_TTL);
+        }
+        removed
+    }
 }
 
 #[cfg(test)]

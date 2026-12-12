@@ -17,6 +17,11 @@ pub const LAYER_SOCKET: u32 = 3;
 pub const FLAG_SNIFF: u64 = 0x0001;
 pub const FLAG_RECV_ONLY: u64 = 0x0004;
 pub const FLAG_SEND_ONLY: u64 = 0x0008;
+pub const EVENT_FLOW_ESTABLISHED: u8 = 1;
+pub const EVENT_FLOW_DELETED: u8 = 2;
+pub const PARAM_QUEUE_LENGTH: u32 = 0;
+pub const PARAM_QUEUE_TIME: u32 = 1;
+pub const PARAM_QUEUE_SIZE: u32 = 2;
 const SHUTDOWN_BOTH: u32 = 0x3;
 
 /// `WINDIVERT_ADDRESS` (80 bytes). Bitfield word: bits 0-7 layer, 8-15 event,
@@ -51,6 +56,31 @@ impl Address {
     pub fn socket_process_id(&self) -> u32 {
         u32::from_ne_bytes(self.data[16..20].try_into().unwrap())
     }
+    /// Parse `WINDIVERT_DATA_FLOW` metadata from `WINDIVERT_LAYER_FLOW` events
+    /// (verified against `basil00/WinDivert` v2.2.2 `include/windivert.h`).
+    pub fn flow_info(&self) -> FlowInfo {
+        let read_v4 = |slice: &[u8]| -> Option<Ipv4Addr> {
+            let w0 = u32::from_ne_bytes(slice[0..4].try_into().unwrap());
+            let w1 = u32::from_ne_bytes(slice[4..8].try_into().unwrap());
+            let w2 = u32::from_ne_bytes(slice[8..12].try_into().unwrap());
+            let w3 = u32::from_ne_bytes(slice[12..16].try_into().unwrap());
+            if w3 == 0 && w2 == 0 && w1 == 0x0000_FFFF {
+                Some(Ipv4Addr::from(w0))
+            } else {
+                None
+            }
+        };
+        FlowInfo {
+            event: self.event(),
+            outbound: self.outbound(),
+            pid: self.socket_process_id(),
+            local_v4: read_v4(&self.data[20..36]),
+            remote_v4: read_v4(&self.data[36..52]),
+            local_port: u16::from_ne_bytes(self.data[52..54].try_into().unwrap()),
+            remote_port: u16::from_ne_bytes(self.data[54..56].try_into().unwrap()),
+            protocol: self.data[56],
+        }
+    }
     pub fn if_idx(&self) -> u32 {
         u32::from_ne_bytes(self.data[0..4].try_into().unwrap())
     }
@@ -68,9 +98,24 @@ impl Address {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowInfo {
+    pub event: u8,
+    pub outbound: bool,
+    pub pid: u32,
+    pub local_v4: Option<Ipv4Addr>,
+    pub remote_v4: Option<Ipv4Addr>,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub protocol: u8,
+}
+
 type OpenFn = unsafe extern "C" fn(*const i8, u32, i16, u64) -> Handle;
 type RecvFn = unsafe extern "C" fn(Handle, *mut c_void, u32, *mut u32, *mut Address) -> i32;
+type RecvExFn = unsafe extern "C" fn(Handle, *mut c_void, u32, *mut u32, u64, *mut Address, *mut u32, *mut c_void) -> i32;
 type SendFn = unsafe extern "C" fn(Handle, *const c_void, u32, *mut u32, *const Address) -> i32;
+type SendExFn = unsafe extern "C" fn(Handle, *const c_void, u32, *mut u32, u64, *const Address, u32, *mut c_void) -> i32;
+type SetParamFn = unsafe extern "C" fn(Handle, u32, u64) -> i32;
 type HandleFn = unsafe extern "C" fn(Handle) -> i32;
 type ShutdownFn = unsafe extern "C" fn(Handle, u32) -> i32;
 type CompileFn = unsafe extern "C" fn(*const i8, u32, *mut i8, u32, *mut *const i8, *mut u32) -> i32;
@@ -79,7 +124,10 @@ pub struct WinDivertLib {
     _lib: libloading::Library,
     open: OpenFn,
     recv: RecvFn,
+    recv_ex: RecvExFn,
     send: SendFn,
+    send_ex: SendExFn,
+    set_param: SetParamFn,
     close: HandleFn,
     shutdown: ShutdownFn,
     compile: CompileFn,
@@ -264,11 +312,14 @@ impl WinDivertLib {
             let lib: libloading::Library = lib.into();
             let open = *lib.get::<OpenFn>(b"WinDivertOpen\0")?;
             let recv = *lib.get::<RecvFn>(b"WinDivertRecv\0")?;
+            let recv_ex = *lib.get::<RecvExFn>(b"WinDivertRecvEx\0")?;
             let send = *lib.get::<SendFn>(b"WinDivertSend\0")?;
+            let send_ex = *lib.get::<SendExFn>(b"WinDivertSendEx\0")?;
+            let set_param = *lib.get::<SetParamFn>(b"WinDivertSetParam\0")?;
             let close = *lib.get::<HandleFn>(b"WinDivertClose\0")?;
             let shutdown = *lib.get::<ShutdownFn>(b"WinDivertShutdown\0")?;
             let compile = *lib.get::<CompileFn>(b"WinDivertHelperCompileFilter\0")?;
-            Ok(WinDivertLib { _lib: lib, open, recv, send, close, shutdown, compile })
+            Ok(WinDivertLib { _lib: lib, open, recv, recv_ex, send, send_ex, set_param, close, shutdown, compile })
         }
     }
 
@@ -331,6 +382,30 @@ impl Divert {
         Ok(n as usize)
     }
 
+    /// Receive up to `addrs.len()` packets/events in one kernel transition (`WinDivertRecvEx`, S3).
+    /// Returns `(bytes_received, addr_count)`.
+    pub fn recv_ex(&self, buf: &mut [u8], addrs: &mut [Address]) -> std::io::Result<(usize, usize)> {
+        let mut recv_len = 0u32;
+        let mut addr_len = (addrs.len() * std::mem::size_of::<Address>()) as u32;
+        let ok = unsafe {
+            (self.lib.recv_ex)(
+                self.h,
+                if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr().cast() },
+                buf.len() as u32,
+                &mut recv_len,
+                0,
+                addrs.as_mut_ptr(),
+                &mut addr_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let count = (addr_len as usize) / std::mem::size_of::<Address>();
+        Ok((recv_len as usize, count.min(addrs.len())))
+    }
+
     pub fn send(&self, pkt: &[u8], addr: &Address) -> std::io::Result<()> {
         let mut n = 0u32;
         let ok = unsafe { (self.lib.send)(self.h, pkt.as_ptr().cast(), pkt.len() as u32, &mut n, addr) };
@@ -340,10 +415,90 @@ impl Divert {
         Ok(())
     }
 
-    /// Wake a blocked `recv` so its thread can exit.
+    /// Reinject a contiguous batch of packets in a single kernel transition (`WinDivertSendEx`, S3).
+    pub fn send_ex(&self, pkt_buf: &[u8], addrs: &[Address]) -> std::io::Result<usize> {
+        if addrs.is_empty() || pkt_buf.is_empty() {
+            return Ok(0);
+        }
+        let mut sent = 0u32;
+        let addr_len = (addrs.len() * std::mem::size_of::<Address>()) as u32;
+        let ok = unsafe {
+            (self.lib.send_ex)(
+                self.h,
+                pkt_buf.as_ptr().cast(),
+                pkt_buf.len() as u32,
+                &mut sent,
+                0,
+                addrs.as_ptr(),
+                addr_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(sent as usize)
+    }
+
+    /// Tune kernel queue length/time/size parameters (`WinDivertSetParam`, S3).
+    pub fn set_param(&self, param: u32, value: u64) -> std::io::Result<()> {
+        let ok = unsafe { (self.lib.set_param)(self.h, param, value) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Wake a blocked `recv` / `recv_ex` so its thread can exit.
     pub fn shutdown(&self) {
         unsafe { (self.lib.shutdown)(self.h, SHUTDOWN_BOTH) };
     }
+}
+
+/// Partition a concatenated packet buffer produced by `WinDivertRecvEx` into
+/// `(start, end)` slices matching `addrs[..expected_count]`.
+pub fn split_batch_packets(buf: &[u8], expected_count: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(expected_count);
+    let mut off = 0usize;
+    while off < buf.len() && out.len() < expected_count {
+        let ver = buf[off] >> 4;
+        let pkt_len = match ver {
+            4 if off + 4 <= buf.len() => u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize,
+            6 if off + 6 <= buf.len() => 40 + u16::from_be_bytes([buf[off + 4], buf[off + 5]]) as usize,
+            _ => break,
+        };
+        if pkt_len == 0 || off + pkt_len > buf.len() {
+            break;
+        }
+        out.push((off, off + pkt_len));
+        off += pkt_len;
+    }
+    out
+}
+
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i8, optlen: i32) -> i32;
+}
+
+/// Raise Windows UDP socket `SO_RCVBUF` and `SO_SNDBUF` to reduce packet drops
+/// during high-throughput WireGuard bursts (S3).
+pub fn tune_udp_socket_buffers(sock: &std::net::UdpSocket, bytes: i32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    let raw = sock.as_raw_socket() as usize;
+    let val = bytes.to_ne_bytes();
+    unsafe {
+        if setsockopt(raw, SOL_SOCKET, SO_RCVBUF, val.as_ptr().cast(), 4) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if setsockopt(raw, SOL_SOCKET, SO_SNDBUF, val.as_ptr().cast(), 4) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Divert {
@@ -462,14 +617,30 @@ impl OwnerTable {
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+impl FileTime {
+    fn as_u64(self) -> u64 {
+        ((self.high as u64) << 32) | (self.low as u64)
+    }
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn QueryFullProcessImageNameW(h: Handle, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+    fn GetProcessTimes(h: Handle, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     fn CloseHandle(h: Handle) -> i32;
 }
 
-pub fn process_path(pid: u32) -> Option<PathBuf> {
+/// Return `(creation_time_filetime, full_exe_path)` for `pid` in a single handle open (S5).
+/// Keying process rule caches by `(pid, creation_time)` eliminates PID-reuse misattribution.
+pub fn process_identity(pid: u32) -> Option<(u64, PathBuf)> {
     if pid == 0 || pid == 4 {
         return None;
     }
@@ -478,15 +649,116 @@ pub fn process_path(pid: u32) -> Option<PathBuf> {
         if h.is_null() {
             return None;
         }
+        let mut create = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let got_times = GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user) != 0;
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
         CloseHandle(h);
-        if ok == 0 {
+        if ok == 0 || !got_times {
             return None;
         }
         use std::os::windows::ffi::OsStringExt;
-        Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])))
+        Some((create.as_u64(), PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]))))
+    }
+}
+
+pub fn process_path(pid: u32) -> Option<PathBuf> {
+    process_identity(pid).map(|(_, p)| p)
+}
+
+/// Bounded O(1) socket-owner index fed by `WINDIVERT_LAYER_FLOW` events (S5),
+/// avoiding repeated `GetExtendedTcpTable` / `GetExtendedUdpTable` full-table
+/// allocations on new connections.
+#[derive(Default)]
+pub struct FlowOwnerIndex {
+    v4_exact: std::collections::HashMap<(u8, Ipv4Addr, u16, Ipv4Addr, u16), u32>,
+    v4_udp_local: std::collections::HashMap<(u8, u16), u32>,
+    v6_ports: std::collections::HashMap<(u8, u16), u32>,
+}
+
+const FLOW_INDEX_CAP: usize = 65_536;
+
+impl FlowOwnerIndex {
+    pub fn apply(&mut self, info: FlowInfo) {
+        if info.pid == 0 {
+            return;
+        }
+        if info.event == EVENT_FLOW_ESTABLISHED {
+            if self.v4_exact.len() >= FLOW_INDEX_CAP {
+                self.v4_exact.clear();
+                self.v4_udp_local.clear();
+                self.v6_ports.clear();
+            }
+            if let (Some(lip), Some(rip)) = (info.local_v4, info.remote_v4) {
+                self.v4_exact.insert((info.protocol, lip, info.local_port, rip, info.remote_port), info.pid);
+                if info.protocol == crate::packet::PROTO_UDP {
+                    self.v4_udp_local.insert((info.protocol, info.local_port), info.pid);
+                }
+            } else {
+                self.v6_ports.insert((info.protocol, info.local_port), info.pid);
+            }
+        } else if info.event == EVENT_FLOW_DELETED {
+            if let (Some(lip), Some(rip)) = (info.local_v4, info.remote_v4) {
+                self.v4_exact.remove(&(info.protocol, lip, info.local_port, rip, info.remote_port));
+            } else {
+                self.v6_ports.remove(&(info.protocol, info.local_port));
+            }
+        }
+    }
+
+    pub fn lookup_v4(&self, proto: u8, local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16)) -> Option<u32> {
+        self.v4_exact
+            .get(&(proto, local.0, local.1, remote.0, remote.1))
+            .copied()
+            .or_else(|| {
+                if proto == crate::packet::PROTO_UDP {
+                    self.v4_udp_local.get(&(proto, local.1)).copied()
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn lookup_v6(&self, proto: u8, local_port: u16) -> Option<u32> {
+        self.v6_ports.get(&(proto, local_port)).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.v4_exact.len() + self.v6_ports.len()
+    }
+}
+
+/// PID-reuse-safe app-selection cache keyed by `(pid, creation_time)` (S5).
+/// Even if Windows recycles a PID immediately after process exit, the new
+/// creation time misses the cache and re-evaluates rules with 0% misattribution.
+#[derive(Default)]
+pub struct PidRuleCache {
+    entries: std::collections::HashMap<(u32, u64), bool>,
+}
+
+const PID_CACHE_CAP: usize = 4096;
+
+impl PidRuleCache {
+    pub fn is_selected<F>(&mut self, pid: u32, rules: &crate::rules::AppRules, mut identity_fn: F) -> bool
+    where
+        F: FnMut(u32) -> Option<(u64, PathBuf)>,
+    {
+        let Some((creation_time, path)) = identity_fn(pid) else {
+            return false;
+        };
+        if let Some(&cached) = self.entries.get(&(pid, creation_time)) {
+            return cached;
+        }
+        if self.entries.len() >= PID_CACHE_CAP {
+            self.entries.clear();
+        }
+        let selected = rules.matches(&path);
+        self.entries.insert((pid, creation_time), selected);
+        selected
     }
 }
 
@@ -895,5 +1167,84 @@ mod tests {
         assert!(validate_local_exe_path(Path::new(r"C:\Windows\System32\svchost.exe"), false).is_err());
         assert!(validate_local_exe_path(Path::new(r"C:\Windows\System32\svchost.exe"), true).is_ok());
         assert!(validate_local_exe_path(Path::new(r"C:\Program Files\Mozilla Firefox\firefox.exe"), false).is_ok());
+    }
+
+    #[test]
+    fn split_batch_packets_slices_mixed_v4_and_v6_buffers() {
+        let mut p1 = vec![0u8; 40];
+        p1[0] = 0x45;
+        p1[2..4].copy_from_slice(&40u16.to_be_bytes());
+        let mut p2 = vec![0u8; 56]; // 40 IPv6 hdr + 16 payload
+        p2[0] = 0x60;
+        p2[4..6].copy_from_slice(&16u16.to_be_bytes());
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&p1);
+        batch.extend_from_slice(&p2);
+        let slices = split_batch_packets(&batch, 2);
+        assert_eq!(slices, vec![(0, 40), (40, 96)]);
+    }
+
+    #[test]
+    fn flow_info_decodes_windivert_v4_mapped_tuple_and_index_tracks_lifecycle() {
+        let mut addr = Address::default();
+        addr.bits = LAYER_FLOW | ((EVENT_FLOW_ESTABLISHED as u32) << 8) | (1 << 17);
+        addr.data[16..20].copy_from_slice(&4242u32.to_ne_bytes()); // pid
+        // IPv4-mapped 192.168.1.20 -> words [0xc0a80114, 0x0000ffff, 0, 0]
+        addr.data[20..24].copy_from_slice(&u32::from(Ipv4Addr::new(192, 168, 1, 20)).to_ne_bytes());
+        addr.data[24..28].copy_from_slice(&0x0000_FFFFu32.to_ne_bytes());
+        // IPv4-mapped 1.1.1.1
+        addr.data[36..40].copy_from_slice(&u32::from(Ipv4Addr::new(1, 1, 1, 1)).to_ne_bytes());
+        addr.data[40..44].copy_from_slice(&0x0000_FFFFu32.to_ne_bytes());
+        addr.data[52..54].copy_from_slice(&51234u16.to_ne_bytes());
+        addr.data[54..56].copy_from_slice(&443u16.to_ne_bytes());
+        addr.data[56] = crate::packet::PROTO_TCP;
+
+        let info = addr.flow_info();
+        assert_eq!(info.pid, 4242);
+        assert_eq!(info.local_v4, Some(Ipv4Addr::new(192, 168, 1, 20)));
+        assert_eq!(info.remote_v4, Some(Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!((info.local_port, info.remote_port, info.protocol), (51234, 443, 6));
+
+        let mut idx = FlowOwnerIndex::default();
+        idx.apply(info);
+        assert_eq!(idx.lookup_v4(6, (Ipv4Addr::new(192, 168, 1, 20), 51234), (Ipv4Addr::new(1, 1, 1, 1), 443)), Some(4242));
+
+        let mut del = info;
+        del.event = EVENT_FLOW_DELETED;
+        idx.apply(del);
+        assert_eq!(idx.lookup_v4(6, (Ipv4Addr::new(192, 168, 1, 20), 51234), (Ipv4Addr::new(1, 1, 1, 1), 443)), None);
+    }
+
+    #[test]
+    fn pid_rule_cache_has_zero_misattribution_on_immediate_pid_reuse() {
+        let rules = crate::rules::AppRules::new(&[PathBuf::from(r"C:\Apps\Discord\Discord.exe")]);
+        let mut cache = PidRuleCache::default();
+        // PID 4242 starts as Discord.exe (creation_time 1000) -> selected.
+        assert!(cache.is_selected(4242, &rules, |_| Some((1000, PathBuf::from(r"C:\Apps\Discord\Discord.exe")))));
+        // OS immediately recycles PID 4242 for notepad.exe (creation_time 2000) -> NOT selected!
+        assert!(!cache.is_selected(4242, &rules, |_| Some((2000, PathBuf::from(r"C:\Windows\notepad.exe")))));
+        // Real OS identity lookup succeeds for current process.
+        let (ct, path) = process_identity(std::process::id()).expect("process_identity on self");
+        assert!(ct > 0);
+        assert_eq!(path.extension().unwrap().to_ascii_lowercase(), "exe");
+    }
+
+    #[test]
+    fn tune_udp_socket_buffers_succeeds_on_windows() {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tune_udp_socket_buffers(&s, 4 * 1024 * 1024).unwrap();
+    }
+
+    #[test]
+    fn flow_layer_filter_compiles() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = [manifest.join("target").join("debug"), manifest.join("..").join("..").join("target").join("debug")]
+            .into_iter()
+            .find(|d| d.join("WinDivert.dll").exists())
+            .unwrap_or_else(|| manifest.join("target").join("debug"));
+        let Ok(lib) = WinDivertLib::load(&dir) else {
+            return;
+        };
+        lib.check_filter_layer("outbound and (tcp or udp)", LAYER_FLOW).unwrap();
     }
 }

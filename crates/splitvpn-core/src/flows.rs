@@ -1,6 +1,6 @@
 //! Per-flow routing decisions and the NAT state for tunnelled flows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,9 @@ impl Default for Timeouts {
 pub struct FlowTable {
     flows: HashMap<FlowKey, Flow>,
     nat: HashMap<ReverseKey, (NatEntry, FlowKey)>,
+    /// Round-robin cursor for S4 incremental bounded expiry so sweeping never
+    /// causes a stop-the-world O(N) hitch at 10k-100k flows.
+    expiry_ring: VecDeque<FlowKey>,
     pub timeouts: Timeouts,
 }
 
@@ -92,10 +95,13 @@ impl FlowTable {
     }
 
     pub fn insert_direct(&mut self, key: FlowKey, now: Instant) {
-        self.flows.insert(
-            key,
-            Flow { route: Route::Direct, last_seen: now, closing: false, reverse: None },
-        );
+        let is_new = self
+            .flows
+            .insert(key, Flow { route: Route::Direct, last_seen: now, closing: false, reverse: None })
+            .is_none();
+        if is_new {
+            self.expiry_ring.push_back(key);
+        }
     }
 
     /// Record a tunnelled flow. `tunnel_remote` is where the packet is
@@ -122,10 +128,13 @@ impl FlowTable {
                 }
         let entry = NatEntry { local_ip: key.local_ip, orig_remote_ip: key.remote_ip, if_idx, sub_if_idx };
         self.nat.insert(rk, (entry, key));
-        self.flows.insert(
-            key,
-            Flow { route: Route::Tunnel, last_seen: now, closing: false, reverse: Some(rk) },
-        );
+        let is_new = self
+            .flows
+            .insert(key, Flow { route: Route::Tunnel, last_seen: now, closing: false, reverse: Some(rk) })
+            .is_none();
+        if is_new {
+            self.expiry_ring.push_back(key);
+        }
     }
 
     /// Find the NAT entry for a packet that came out of the tunnel.
@@ -138,8 +147,48 @@ impl FlowTable {
         Some(entry)
     }
 
-    /// Drop expired flows. Returns how many were removed.
+    /// Incrementally inspect up to `max_inspect` flows in round-robin order and
+    /// drop expired entries (S4). Bounds worst-case lock hold time to O(budget)
+    /// regardless of total flow-table size.
+    pub fn sweep_budget(&mut self, now: Instant, max_inspect: usize) -> usize {
+        let steps = max_inspect.min(self.expiry_ring.len());
+        let mut removed = 0usize;
+        for _ in 0..steps {
+            let Some(k) = self.expiry_ring.pop_front() else {
+                break;
+            };
+            let Some(f) = self.flows.get(&k) else {
+                continue;
+            };
+            let limit = match (k.proto, f.closing) {
+                (crate::packet::PROTO_TCP, true) => self.timeouts.tcp_closing,
+                (crate::packet::PROTO_TCP, false) => self.timeouts.tcp,
+                _ => self.timeouts.udp,
+            };
+            if now.saturating_duration_since(f.last_seen) >= limit {
+                if let Some(dead) = self.flows.remove(&k)
+                    && let Some(rk) = dead.reverse
+                    && self.nat.get(&rk).map(|(_, owner)| *owner == k).unwrap_or(false)
+                {
+                    self.nat.remove(&rk);
+                }
+                removed += 1;
+            } else {
+                self.expiry_ring.push_back(k);
+            }
+        }
+        removed
+    }
+
+    /// Drop all expired flows (used in tests and full-flush paths).
     pub fn sweep(&mut self, now: Instant) -> usize {
+        let len = self.expiry_ring.len();
+        self.sweep_budget(now, len)
+    }
+
+    /// Legacy O(N) full-table `retain` sweep kept strictly for A/B benchmark
+    /// comparison in `examples/bench_s3_s6.rs`.
+    pub fn sweep_full_retain_baseline(&mut self, now: Instant) -> usize {
         let before = self.flows.len();
         let t = &self.timeouts;
         let mut dead_reverse = Vec::new();
@@ -151,9 +200,10 @@ impl FlowTable {
             };
             let alive = now.saturating_duration_since(f.last_seen) < limit;
             if !alive
-                && let Some(rk) = f.reverse {
-                    dead_reverse.push((rk, *k));
-                }
+                && let Some(rk) = f.reverse
+            {
+                dead_reverse.push((rk, *k));
+            }
             alive
         });
         for (rk, k) in dead_reverse {
@@ -161,12 +211,14 @@ impl FlowTable {
                 self.nat.remove(&rk);
             }
         }
+        self.expiry_ring.retain(|k| self.flows.contains_key(k));
         before - self.flows.len()
     }
 
     pub fn clear(&mut self) {
         self.flows.clear();
         self.nat.clear();
+        self.expiry_ring.clear();
     }
 }
 
@@ -244,5 +296,28 @@ mod tests {
         t.touch(&b, false, now + Duration::from_secs(5));
         t.sweep(now + Duration::from_secs(5));
         assert!(t.reverse(&rk, false, now).is_some());
+    }
+
+    #[test]
+    fn incremental_sweep_budget_bounds_work_and_eventually_clears_all() {
+        let mut t = FlowTable::new();
+        let start = Instant::now();
+        for p in 1000u16..1200u16 {
+            t.insert_tunnel(key(PROTO_UDP, p), Ipv4Addr::new(1, 1, 1, 1), 1, 0, start);
+        }
+        assert_eq!(t.len(), 200);
+        let later = start + Duration::from_secs(180);
+        let r1 = t.sweep_budget(later, 64);
+        assert_eq!(r1, 64);
+        assert_eq!(t.len(), 136);
+        let r2 = t.sweep_budget(later, 64);
+        assert_eq!(r2, 64);
+        assert_eq!(t.len(), 72);
+        let r3 = t.sweep_budget(later, 64);
+        assert_eq!(r3, 64);
+        let r4 = t.sweep_budget(later, 64);
+        assert_eq!(r4, 8);
+        assert_eq!(t.len(), 0);
+        assert_eq!(t.tunnelled(), 0);
     }
 }
