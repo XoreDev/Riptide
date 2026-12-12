@@ -58,7 +58,9 @@ struct ServiceRuntime {
     last_reconnect_at: Option<Instant>,
     last_error: Option<String>,
     last_rx_bytes: usize,
-    last_stutter_tx_bytes: usize,
+    last_stutter_voice_bytes: u64,
+    last_stutter_bulk_bytes: u64,
+    last_stutter_preempted: u64,
     last_stutter_at: Option<Instant>,
     stutter_ring: StutterRing,
     tx_without_rx_since: Option<Instant>,
@@ -106,7 +108,9 @@ impl ServiceRuntime {
             last_reconnect_at: None,
             last_error: None,
             last_rx_bytes: 0,
-            last_stutter_tx_bytes: 0,
+            last_stutter_voice_bytes: 0,
+            last_stutter_bulk_bytes: 0,
+            last_stutter_preempted: 0,
             last_stutter_at: None,
             stutter_ring: StutterRing::default(),
             tx_without_rx_since: None,
@@ -199,7 +203,9 @@ impl ServiceRuntime {
             e.stop();
         }
         self.last_rx_bytes = 0;
-        self.last_stutter_tx_bytes = 0;
+        self.last_stutter_voice_bytes = 0;
+        self.last_stutter_bulk_bytes = 0;
+        self.last_stutter_preempted = 0;
         self.last_stutter_at = None;
         self.stutter_ring = StutterRing::default();
         self.tx_without_rx_since = None;
@@ -281,14 +287,23 @@ impl ServiceRuntime {
 
     fn start_tunnel_with(&mut self, cfg: &WgConfig) {
         let rules = AppRules::new(&self.settings.apps);
-        match Engine::start(cfg, rules, self.settings.tunnel_dns, &self.windivert_dir) {
+        match Engine::start_with_policy(
+            cfg,
+            rules,
+            self.settings.tunnel_dns,
+            self.settings.protect_child_processes,
+            &self.settings.voice_priority_apps,
+            &self.windivert_dir,
+        ) {
             Ok(eng) => {
                 self.engine = Some(eng);
                 // Remove WFP block ONLY after WinDivert NETWORK is actively capturing!
                 self.clear_blocker();
                 self.last_error = None;
                 self.last_rx_bytes = 0;
-                self.last_stutter_tx_bytes = 0;
+                self.last_stutter_voice_bytes = 0;
+                self.last_stutter_bulk_bytes = 0;
+                self.last_stutter_preempted = 0;
                 self.last_stutter_at = Some(Instant::now());
                 self.stutter_ring = StutterRing::default();
                 self.tx_without_rx_since = None;
@@ -489,31 +504,23 @@ impl ServiceRuntime {
                 .map(|t| now.saturating_duration_since(t))
                 .unwrap_or_else(|| Duration::from_secs(1));
             if elapsed >= Duration::from_secs(1) {
-                let delta_tx = st.tx_bytes.saturating_sub(self.last_stutter_tx_bytes);
                 let secs = elapsed.as_secs_f64().max(0.5);
-                let total_kbps = ((delta_tx as f64 * 8.0) / 1000.0 / secs).round() as u32;
-                let voice_active = !self.settings.voice_priority_apps.is_empty()
-                    && self.active_apps.iter().any(|a| {
-                        self.settings
-                            .voice_priority_apps
-                            .iter()
-                            .any(|v| v.eq_ignore_ascii_case(a))
-                    });
-                let (voice_kbps, bulk_kbps) = if voice_active && total_kbps > 0 {
-                    let v = total_kbps.min(96);
-                    (v, total_kbps.saturating_sub(v))
-                } else {
-                    (0, total_kbps)
-                };
+                let delta_voice = st.voice_bytes.saturating_sub(self.last_stutter_voice_bytes);
+                let delta_bulk = st.bulk_bytes.saturating_sub(self.last_stutter_bulk_bytes);
+                let delta_preempt = st.voice_preempted_pkts.saturating_sub(self.last_stutter_preempted);
+                let voice_kbps = ((delta_voice as f64 * 8.0) / 1000.0 / secs).round() as u32;
+                let bulk_kbps = ((delta_bulk as f64 * 8.0) / 1000.0 / secs).round() as u32;
                 self.stutter_ring.push(StutterSample {
                     secs_ago: 0,
-                    local_queue_delay_us: 0,
+                    local_queue_delay_us: st.max_queue_delay_us,
                     peer_rtt_ms: st.rtt_ms.or(self.verified_rtt_ms),
                     voice_kbps,
                     bulk_kbps,
-                    voice_preempted_pkts: 0,
+                    voice_preempted_pkts: delta_preempt.min(u32::MAX as u64) as u32,
                 });
-                self.last_stutter_tx_bytes = st.tx_bytes;
+                self.last_stutter_voice_bytes = st.voice_bytes;
+                self.last_stutter_bulk_bytes = st.bulk_bytes;
+                self.last_stutter_preempted = st.voice_preempted_pkts;
                 self.last_stutter_at = Some(now);
             }
         }
@@ -675,7 +682,11 @@ impl ServiceRuntime {
                         self.stop_engine();
                         self.clear_blocker();
                     } else {
-                        eng.update_rules(AppRules::new(&self.settings.apps));
+                        eng.update_policy(
+                            AppRules::new(&self.settings.apps),
+                            self.settings.protect_child_processes,
+                            &self.settings.voice_priority_apps,
+                        );
                     }
                 }
                 let mut sys = sysinfo::System::new();
@@ -839,6 +850,13 @@ impl ServiceRuntime {
             IpcRequest::SetLineagePolicy { enabled } => {
                 self.settings.protect_child_processes = enabled;
                 self.save_user_settings();
+                if let Some(eng) = &self.engine {
+                    eng.update_policy(
+                        AppRules::new(&self.settings.apps),
+                        self.settings.protect_child_processes,
+                        &self.settings.voice_priority_apps,
+                    );
+                }
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::SetVoicePriority { app_name, enabled } => {
@@ -854,6 +872,13 @@ impl ServiceRuntime {
                     self.settings.voice_priority_apps.push(norm);
                 }
                 self.save_user_settings();
+                if let Some(eng) = &self.engine {
+                    eng.update_policy(
+                        AppRules::new(&self.settings.apps),
+                        self.settings.protect_child_processes,
+                        &self.settings.voice_priority_apps,
+                    );
+                }
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::ExportRedactedSupport => {

@@ -32,6 +32,14 @@ pub struct RouterConfig {
 pub trait Owners {
     fn selected_v4(&mut self, proto: u8, local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16)) -> Option<bool>;
     fn selected_v6(&mut self, proto: u8, local_port: u16) -> Option<bool>;
+    /// Optional human/executable name of the last resolved socket owner for Traffic Log receipts.
+    fn last_app_name(&self) -> Option<&str> {
+        None
+    }
+    /// Optional priority-voice flag for the last resolved socket owner.
+    fn last_is_voice(&self) -> bool {
+        false
+    }
 }
 
 pub struct Router {
@@ -110,10 +118,11 @@ impl Router {
                 } else {
                     match owners.selected_v4(h.proto, (h.src, sp), (h.dst, dp)) {
                         Some(true) if (self.cfg.allows)(h.dst) => {
+                            let label = owners.last_app_name().unwrap_or("Protected app").to_string();
                             self.flows.insert_tunnel(key, h.dst, if_idx, sub_if_idx, now);
                             self.receipts.record(
                                 now,
-                                "Protected app",
+                                label,
                                 proto_label,
                                 Disposition::Tunnel,
                                 DecisionReason::MatchedRuleTunnel,
@@ -121,10 +130,11 @@ impl Router {
                             Route::Tunnel
                         }
                         Some(true) => {
+                            let label = owners.last_app_name().unwrap_or("Protected app").to_string();
                             self.flows.insert_direct(key, now);
                             self.receipts.record(
                                 now,
-                                "Protected app",
+                                label,
                                 proto_label,
                                 Disposition::Direct,
                                 DecisionReason::MatchedRuleOutsideAllowedIps,
@@ -132,10 +142,11 @@ impl Router {
                             Route::Direct
                         }
                         Some(false) => {
+                            let label = owners.last_app_name().unwrap_or("Unselected app").to_string();
                             self.flows.insert_direct(key, now);
                             self.receipts.record(
                                 now,
-                                "Unselected app",
+                                label,
                                 proto_label,
                                 Disposition::Direct,
                                 DecisionReason::UnselectedAppDirect,
@@ -207,12 +218,17 @@ impl Router {
         let (sp, dp) = h.ports?;
         let rk = ReverseKey { proto: h.proto, remote_ip: h.src, remote_port: sp, local_port: dp };
         let e = self.flows.reverse(&rk, h.is_fin_or_rst(), now)?;
-        packet::set_dst_v4(pkt, e.local_ip);
-        if e.orig_remote_ip != h.src {
-            packet::set_src_v4(pkt, e.orig_remote_ip);
+        let new_src = (e.orig_remote_ip != h.src).then_some(e.orig_remote_ip);
+        if h.is_syn() && packet::clamp_mss_v4(pkt, self.mss()) {
+            packet::set_dst_v4(pkt, e.local_ip);
+            if let Some(ns) = new_src {
+                packet::set_src_v4(pkt, ns);
+            }
+            packet::fix_checksums_v4(pkt)?;
+        } else {
+            // Fast path: O(1) RFC 1624 incremental checksum update (zero payload scan).
+            packet::rewrite_ips_incremental_v4(pkt, new_src, Some(e.local_ip))?;
         }
-        packet::clamp_mss_v4(pkt, self.mss());
-        packet::fix_checksums_v4(pkt)?;
         Some((e.if_idx, e.sub_if_idx))
     }
 

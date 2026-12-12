@@ -208,6 +208,167 @@ pub fn set_dst_v4(pkt: &mut [u8], ip: Ipv4Addr) {
     pkt[16..20].copy_from_slice(&ip.octets());
 }
 
+/// RFC 1624 O(1) incremental 16-bit one's-complement checksum adjustment for
+/// replacing `old_w` with `new_w` in a packet with valid checksum `old_sum`.
+#[inline]
+fn rfc1624_update_word(old_sum: u16, old_w: u16, new_w: u16) -> u16 {
+    let mut sum = (!old_sum as u32) + ((!old_w as u32) & 0xffff) + (new_w as u32);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    !(sum as u16)
+}
+
+#[inline]
+fn rfc1624_update_ipv4(old_sum: u16, old_ip: Ipv4Addr, new_ip: Ipv4Addr) -> u16 {
+    let o = old_ip.octets();
+    let n = new_ip.octets();
+    let s1 = rfc1624_update_word(old_sum, u16::from_be_bytes([o[0], o[1]]), u16::from_be_bytes([n[0], n[1]]));
+    rfc1624_update_word(s1, u16::from_be_bytes([o[2], o[3]]), u16::from_be_bytes([n[2], n[3]]))
+}
+
+/// Rewrite IPv4 `src` and/or `dst` and update IPv4 + TCP/UDP checksums in O(1)
+/// using RFC 1624 incremental math (zero payload scan). Caller guarantees the
+/// input packet already has RFC-valid checksums (true for all inbound tunnel
+/// packets coming off the remote wire).
+pub fn rewrite_ips_incremental_v4(
+    pkt: &mut [u8],
+    new_src: Option<Ipv4Addr>,
+    new_dst: Option<Ipv4Addr>,
+) -> Option<()> {
+    let h = parse_v4(pkt)?;
+    let mut ip_sum = be16(pkt, 10);
+    let mut l4_delta: Option<(usize, u16)> = if !h.fragment {
+        match h.proto {
+            PROTO_TCP if h.total_len - h.ihl >= 18 => {
+                let off = h.ihl + 16;
+                Some((off, be16(pkt, off)))
+            }
+            PROTO_UDP if h.total_len - h.ihl >= 8 => {
+                let off = h.ihl + 6;
+                let cur = be16(pkt, off);
+                if cur == 0 { None } else { Some((off, cur)) }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(ns) = new_src
+        && ns != h.src
+    {
+        pkt[12..16].copy_from_slice(&ns.octets());
+        ip_sum = rfc1624_update_ipv4(ip_sum, h.src, ns);
+        if let Some((_, ref mut s)) = l4_delta {
+            *s = rfc1624_update_ipv4(*s, h.src, ns);
+        }
+    }
+    if let Some(nd) = new_dst
+        && nd != h.dst
+    {
+        pkt[16..20].copy_from_slice(&nd.octets());
+        ip_sum = rfc1624_update_ipv4(ip_sum, h.dst, nd);
+        if let Some((_, ref mut s)) = l4_delta {
+            *s = rfc1624_update_ipv4(*s, h.dst, nd);
+        }
+    }
+
+    pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    if let Some((off, mut s)) = l4_delta {
+        if h.proto == PROTO_UDP && s == 0 {
+            s = 0xffff;
+        }
+        pkt[off..off + 2].copy_from_slice(&s.to_be_bytes());
+    }
+    Some(())
+}
+
+/// Reusable zero-allocation scratch slab for [`split_v4_into`] on the hot TX path.
+#[derive(Default)]
+pub struct SplitScratch {
+    pub buf: Vec<u8>,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+/// Zero-allocation version of [`split_v4`]: writes segmented/fragmented packets
+/// into `scratch.buf` and records each `(start, end)` slice in `scratch.ranges`.
+pub fn split_v4_into(pkt: &[u8], mtu: usize, scratch: &mut SplitScratch) -> bool {
+    scratch.buf.clear();
+    scratch.ranges.clear();
+    let Some(h) = parse_v4(pkt) else { return false };
+    if h.total_len <= mtu {
+        return false;
+    }
+    if h.proto == PROTO_TCP && !h.fragment {
+        let l4 = &pkt[h.ihl..h.total_len];
+        if l4.len() < 20 {
+            return false;
+        }
+        let data_off = ((l4[12] >> 4) as usize) * 4;
+        let hdr = h.ihl + data_off;
+        let Some(mss) = mtu.checked_sub(hdr).filter(|m| *m >= 8) else { return false };
+        if hdr >= h.total_len {
+            return false;
+        }
+        let payload = &pkt[hdr..h.total_len];
+        let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+        let id = be16(pkt, 4);
+        let flags = l4[13];
+        let total_chunks = payload.len().div_ceil(mss);
+        let last = total_chunks - 1;
+        for (i, c) in payload.chunks(mss).enumerate() {
+            let start = scratch.buf.len();
+            scratch.buf.extend_from_slice(&pkt[..hdr]);
+            scratch.buf.extend_from_slice(c);
+            let end = scratch.buf.len();
+            let p = &mut scratch.buf[start..end];
+            p[2..4].copy_from_slice(&((hdr + c.len()) as u16).to_be_bytes());
+            p[4..6].copy_from_slice(&id.wrapping_add(i as u16).to_be_bytes());
+            let t = h.ihl;
+            let s = seq.wrapping_add((i * mss) as u32);
+            p[t + 4..t + 8].copy_from_slice(&s.to_be_bytes());
+            p[t + 13] = if i == last { flags } else { flags & !(TCP_FIN | 0x08) };
+            if fix_checksums_v4(p).is_none() {
+                scratch.buf.clear();
+                scratch.ranges.clear();
+                return false;
+            }
+            scratch.ranges.push((start, end));
+        }
+        return true;
+    }
+
+    let Some(avail) = mtu.checked_sub(h.ihl) else { return false };
+    let step = (avail / 8) * 8;
+    if step == 0 {
+        return false;
+    }
+    let frag = be16(pkt, 6);
+    let base_off = ((frag & 0x1fff) as usize) * 8;
+    let orig_mf = frag & 0x2000 != 0;
+    let body = &pkt[h.ihl..h.total_len];
+    let total_chunks = body.len().div_ceil(step);
+    let last = total_chunks - 1;
+    for (i, c) in body.chunks(step).enumerate() {
+        let start = scratch.buf.len();
+        scratch.buf.extend_from_slice(&pkt[..h.ihl]);
+        scratch.buf.extend_from_slice(c);
+        let end = scratch.buf.len();
+        let p = &mut scratch.buf[start..end];
+        p[2..4].copy_from_slice(&((h.ihl + c.len()) as u16).to_be_bytes());
+        let off = (base_off + i * step) / 8;
+        let mf = i != last || orig_mf;
+        let f = (off as u16 & 0x1fff) | if mf { 0x2000 } else { 0 };
+        p[6..8].copy_from_slice(&f.to_be_bytes());
+        p[10] = 0;
+        p[11] = 0;
+        let csum = fold(sum16(&p[..h.ihl], 0));
+        p[10..12].copy_from_slice(&csum.to_be_bytes());
+        scratch.ranges.push((start, end));
+    }
+    true
+}
+
 /// Lower the MSS option of a TCP SYN to `max_mss`. Returns true when changed.
 /// The caller must fix checksums afterwards.
 pub fn clamp_mss_v4(pkt: &mut [u8], max_mss: u16) -> bool {
@@ -661,5 +822,62 @@ mod tests {
 
     fn orig_seq(seg: &[u8]) -> [u8; 4] {
         seg[24..28].try_into().unwrap()
+    }
+
+    #[test]
+    fn rfc1624_incremental_checksum_matches_full_recompute_bit_for_bit() {
+        let src_old = Ipv4Addr::new(10, 64, 12, 7);
+        let dst_old = Ipv4Addr::new(192, 168, 1, 50);
+        let src_new = Ipv4Addr::new(1, 1, 1, 1);
+        let dst_new = Ipv4Addr::new(198, 51, 100, 99);
+
+        for len in [0usize, 1, 2, 7, 63, 64, 511, 1200, 1459] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            for is_tcp in [true, false] {
+                let base = if is_tcp {
+                    test_packets::tcp(src_old, 443, dst_old, 54321, false, &payload)
+                } else {
+                    test_packets::udp(src_old, 53, dst_old, 51000, &payload)
+                };
+                for (ns, nd) in [
+                    (Some(src_new), None),
+                    (None, Some(dst_new)),
+                    (Some(src_new), Some(dst_new)),
+                ] {
+                    let mut fast = base.clone();
+                    rewrite_ips_incremental_v4(&mut fast, ns, nd).unwrap();
+
+                    let mut oracle = base.clone();
+                    if let Some(s) = ns {
+                        set_src_v4(&mut oracle, s);
+                    }
+                    if let Some(d) = nd {
+                        set_dst_v4(&mut oracle, d);
+                    }
+                    fix_checksums_v4(&mut oracle).unwrap();
+                    assert_eq!(fast, oracle, "mismatch for is_tcp={is_tcp} len={len} ns={ns:?} nd={nd:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_v4_into_matches_split_v4_with_zero_extra_allocations() {
+        let payload: Vec<u8> = (0..4000).map(|i| (i & 0xff) as u8).collect();
+        let pkt = test_packets::tcp(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            false,
+            &payload,
+        );
+        let expected = split_v4(&pkt, 1280).unwrap();
+        let mut scratch = SplitScratch::default();
+        assert!(split_v4_into(&pkt, 1280, &mut scratch));
+        assert_eq!(scratch.ranges.len(), expected.len());
+        for (i, &(s, e)) in scratch.ranges.iter().enumerate() {
+            assert_eq!(&scratch.buf[s..e], expected[i].as_slice());
+        }
     }
 }

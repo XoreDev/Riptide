@@ -568,6 +568,44 @@ pub fn split_batch_packets(buf: &[u8], expected_count: usize) -> Vec<(usize, usi
 #[link(name = "ws2_32")]
 unsafe extern "system" {
     fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i8, optlen: i32) -> i32;
+    fn WSAIoctl(
+        s: usize,
+        dw_io_control_code: u32,
+        lpv_in_buffer: *const c_void,
+        cb_in_buffer: u32,
+        lpv_out_buffer: *mut c_void,
+        cb_out_buffer: u32,
+        lpcb_bytes_returned: *mut u32,
+        lp_overlapped: *mut c_void,
+        lp_completion_routine: *mut c_void,
+    ) -> i32;
+}
+
+/// Disable Windows `WSAECONNRESET` errors caused by ICMP Port Unreachable on
+/// UDP sockets (`SIO_UDP_CONNRESET = false`), preventing spurious recv resets.
+pub fn disable_udp_connreset(sock: &std::net::UdpSocket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let raw = sock.as_raw_socket() as usize;
+    let flag: i32 = 0;
+    let mut bytes_returned: u32 = 0;
+    let rc = unsafe {
+        WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&flag as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Raise Windows UDP socket `SO_RCVBUF` and `SO_SNDBUF` to reduce packet drops
@@ -725,11 +763,42 @@ unsafe extern "system" {
     fn QueryFullProcessImageNameW(h: Handle, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
     fn GetProcessTimes(h: Handle, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     fn CloseHandle(h: Handle) -> i32;
+    fn GetCurrentThread() -> Handle;
+    fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
 }
 
-/// Return `(creation_time_filetime, full_exe_path)` for `pid` in a single handle open (S5).
-/// Keying process rule caches by `(pid, creation_time)` eliminates PID-reuse misattribution.
-pub fn process_identity(pid: u32) -> Option<(u64, PathBuf)> {
+#[repr(C)]
+struct ProcessBasicInfo {
+    reserved1: *mut c_void,
+    peb_base_address: *mut c_void,
+    reserved2: [*mut c_void; 2],
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        handle: Handle,
+        info_class: u32,
+        info: *mut c_void,
+        info_len: u32,
+        return_len: *mut u32,
+    ) -> i32;
+}
+
+/// Raise the calling data-plane thread priority to `THREAD_PRIORITY_ABOVE_NORMAL`
+/// so background builds or game shader compiles do not induce VPN micro-stutters.
+pub fn raise_current_thread_priority() {
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+/// Return `(creation_time_filetime, parent_pid, full_exe_path)` for `pid` in a
+/// single handle open, enabling O(1) timestamp-verified process lineage walks.
+pub fn process_identity_with_parent(pid: u32) -> Option<(u64, u32, PathBuf)> {
     if pid == 0 || pid == 4 {
         return None;
     }
@@ -743,6 +812,21 @@ pub fn process_identity(pid: u32) -> Option<(u64, PathBuf)> {
         let mut kernel = FileTime::default();
         let mut user = FileTime::default();
         let got_times = GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user) != 0;
+        let mut pbi = ProcessBasicInfo {
+            reserved1: std::ptr::null_mut(),
+            peb_base_address: std::ptr::null_mut(),
+            reserved2: [std::ptr::null_mut(); 2],
+            unique_process_id: 0,
+            inherited_from_unique_process_id: 0,
+        };
+        let mut ret_len = 0u32;
+        let pbi_ok = NtQueryInformationProcess(
+            h,
+            0, // ProcessBasicInformation
+            (&mut pbi as *mut ProcessBasicInfo).cast(),
+            std::mem::size_of::<ProcessBasicInfo>() as u32,
+            &mut ret_len,
+        ) == 0;
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
@@ -750,9 +834,16 @@ pub fn process_identity(pid: u32) -> Option<(u64, PathBuf)> {
         if ok == 0 || !got_times {
             return None;
         }
+        let parent_pid = if pbi_ok { pbi.inherited_from_unique_process_id as u32 } else { 0 };
         use std::os::windows::ffi::OsStringExt;
-        Some((create.as_u64(), PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]))))
+        Some((create.as_u64(), parent_pid, PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]))))
     }
+}
+
+/// Return `(creation_time_filetime, full_exe_path)` for `pid` in a single handle open (S5).
+/// Keying process rule caches by `(pid, creation_time)` eliminates PID-reuse misattribution.
+pub fn process_identity(pid: u32) -> Option<(u64, PathBuf)> {
+    process_identity_with_parent(pid).map(|(ct, _, path)| (ct, path))
 }
 
 pub fn process_path(pid: u32) -> Option<PathBuf> {
