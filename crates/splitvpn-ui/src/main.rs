@@ -6,10 +6,42 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod globe;
 mod gui;
+mod icons;
+mod theme;
 
 fn main() {
-    if let Err(e) = gui::run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut demo: Option<gui::DemoScenario> = None;
+    let mut initial_theme = theme::ThemeMode::Dark;
+    let mut zoom: f32 = 1.0;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--demo" => {
+                demo = match it.next().as_deref() {
+                    Some("recovery") => Some(gui::DemoScenario::RecoveryBlocked),
+                    Some("unknown") => Some(gui::DemoScenario::UnknownState),
+                    _ => Some(gui::DemoScenario::Protected),
+                };
+            }
+            "--theme" => {
+                initial_theme = match it.next().as_deref() {
+                    Some("light") => theme::ThemeMode::Light,
+                    Some("hc") | Some("high-contrast") => theme::ThemeMode::HighContrast,
+                    _ => theme::ThemeMode::Dark,
+                };
+            }
+            "--zoom" => {
+                if let Some(v) = it.next().and_then(|s| s.parse::<f32>().ok()) {
+                    zoom = v.clamp(1.0, 2.5);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Err(e) = gui::run(demo, initial_theme, zoom) {
         eprintln!("{e}");
     }
 }
