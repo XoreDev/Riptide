@@ -90,8 +90,53 @@ pub fn parse_v6(pkt: &[u8]) -> Option<V6> {
     if pkt.len() < 40 || pkt[0] >> 4 != 6 {
         return None;
     }
-    let next_header = pkt[6];
-    let l4 = &pkt[40..];
+    let mut next_header = pkt[6];
+    let mut offset = 40usize;
+    for _ in 0..8 {
+        match next_header {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60): length = (hdr_ext_len + 1) * 8
+            0 | 43 | 60 => {
+                if offset + 8 > pkt.len() {
+                    return None;
+                }
+                let next = pkt[offset];
+                let len = (pkt[offset + 1] as usize + 1) * 8;
+                if offset + len > pkt.len() {
+                    return None;
+                }
+                next_header = next;
+                offset += len;
+            }
+            // Fragment header (44): fixed 8 bytes; offset is top 13 bits of bytes [2..4]
+            44 => {
+                if offset + 8 > pkt.len() {
+                    return None;
+                }
+                let next = pkt[offset];
+                let frag_off = be16(pkt, offset + 2) >> 3;
+                next_header = next;
+                offset += 8;
+                if frag_off != 0 {
+                    return Some(V6 { next_header, ports: None });
+                }
+            }
+            // Authentication Header (51): length = (payload_len + 2) * 4
+            51 => {
+                if offset + 8 > pkt.len() {
+                    return None;
+                }
+                let next = pkt[offset];
+                let len = (pkt[offset + 1] as usize + 2) * 4;
+                if offset + len > pkt.len() {
+                    return None;
+                }
+                next_header = next;
+                offset += len;
+            }
+            _ => break,
+        }
+    }
+    let l4 = &pkt[offset..];
     let ports = match next_header {
         PROTO_TCP | PROTO_UDP if l4.len() >= 4 => Some((be16(l4, 0), be16(l4, 2))),
         _ => None,
@@ -442,5 +487,51 @@ mod tests {
         let mut bad = p.clone();
         bad[2..4].copy_from_slice(&9000u16.to_be_bytes());
         assert!(parse_v4(&bad).is_none());
+    }
+
+    #[test]
+    fn parse_v6_walks_extension_headers() {
+        // IPv6 (40) + Hop-by-Hop (0, len=8) + Routing (43, len=8) + TCP (6, src=50000, dst=443)
+        let mut pkt = vec![0u8; 40 + 8 + 8 + 20];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(8 + 8 + 20u16).to_be_bytes());
+        pkt[6] = 0; // Hop-by-Hop
+        // Hop-by-Hop at 40..48: next=43 (Routing), hdr_ext_len=0 -> 8 bytes
+        pkt[40] = 43;
+        pkt[41] = 0;
+        // Routing at 48..56: next=6 (TCP), hdr_ext_len=0 -> 8 bytes
+        pkt[48] = PROTO_TCP;
+        pkt[49] = 0;
+        // TCP ports at 56..60
+        pkt[56..58].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[58..60].copy_from_slice(&443u16.to_be_bytes());
+
+        let v6 = parse_v6(&pkt).expect("valid v6 with extension headers");
+        assert_eq!(v6.next_header, PROTO_TCP);
+        assert_eq!(v6.ports, Some((50000, 443)));
+
+        // Fragment header (44, fixed 8 bytes) with offset=0 -> UDP (17)
+        let mut frag0 = vec![0u8; 40 + 8 + 8];
+        frag0[0] = 0x60;
+        frag0[6] = 44; // Fragment
+        frag0[40] = PROTO_UDP;
+        frag0[42..44].copy_from_slice(&0x0001u16.to_be_bytes()); // offset=0, M=1
+        frag0[48..50].copy_from_slice(&5353u16.to_be_bytes());
+        frag0[50..52].copy_from_slice(&53u16.to_be_bytes());
+        let f0 = parse_v6(&frag0).expect("valid v6 first fragment");
+        assert_eq!(f0.next_header, PROTO_UDP);
+        assert_eq!(f0.ports, Some((5353, 53)));
+
+        // Non-initial fragment (offset > 0) has no L4 ports
+        let mut frag1 = frag0.clone();
+        frag1[42..44].copy_from_slice(&0x0010u16.to_be_bytes()); // offset=2 (16 bytes)
+        let f1 = parse_v6(&frag1).expect("valid v6 non-initial fragment");
+        assert_eq!(f1.ports, None);
+
+        // Truncated extension header rejected
+        let mut bad = vec![0u8; 44];
+        bad[0] = 0x60;
+        bad[6] = 60; // Destination Options (needs at least 8 bytes)
+        assert!(parse_v6(&bad).is_none());
     }
 }

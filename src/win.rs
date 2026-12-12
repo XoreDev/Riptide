@@ -12,6 +12,10 @@ const INVALID_HANDLE: Handle = -1isize as Handle;
 // ---------------------------------------------------------------- WinDivert
 
 pub const LAYER_NETWORK: u32 = 0;
+pub const LAYER_FLOW: u32 = 2;
+pub const LAYER_SOCKET: u32 = 3;
+pub const FLAG_SNIFF: u64 = 0x0001;
+pub const FLAG_RECV_ONLY: u64 = 0x0004;
 pub const FLAG_SEND_ONLY: u64 = 0x0008;
 const SHUTDOWN_BOTH: u32 = 0x3;
 
@@ -38,6 +42,14 @@ impl Default for Address {
 impl Address {
     pub fn outbound(&self) -> bool {
         self.bits & (1 << 17) != 0
+    }
+    pub fn event(&self) -> u8 {
+        ((self.bits >> 8) & 0xff) as u8
+    }
+    /// Process ID carried by `WINDIVERT_DATA_SOCKET` and `WINDIVERT_DATA_FLOW`
+    /// (`EndpointId: u64`, `ParentEndpointId: u64`, `ProcessId: u32` at offset 16).
+    pub fn socket_process_id(&self) -> u32 {
+        u32::from_ne_bytes(self.data[16..20].try_into().unwrap())
     }
     pub fn if_idx(&self) -> u32 {
         u32::from_ne_bytes(self.data[0..4].try_into().unwrap())
@@ -95,15 +107,20 @@ impl WinDivertLib {
         }
     }
 
-    /// Check a filter without the driver; errors name the problem and position.
+    /// Check a network-layer filter without the driver; errors name the problem and position.
     pub fn check_filter(&self, filter: &str) -> Result<()> {
+        self.check_filter_layer(filter, LAYER_NETWORK)
+    }
+
+    /// Check a filter for any WinDivert layer (`LAYER_NETWORK`, `LAYER_FLOW`, `LAYER_SOCKET`).
+    pub fn check_filter_layer(&self, filter: &str, layer: u32) -> Result<()> {
         let f = CString::new(filter)?;
         let mut err: *const i8 = std::ptr::null();
         let mut pos = 0u32;
-        let ok = unsafe { (self.compile)(f.as_ptr(), LAYER_NETWORK, std::ptr::null_mut(), 0, &mut err, &mut pos) };
+        let ok = unsafe { (self.compile)(f.as_ptr(), layer, std::ptr::null_mut(), 0, &mut err, &mut pos) };
         if ok == 0 {
             let msg = if err.is_null() { "unknown".into() } else { unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned() };
-            bail!("bad WinDivert filter at position {pos}: {msg}\n  {filter}");
+            bail!("bad WinDivert filter (layer {layer}) at position {pos}: {msg}\n  {filter}");
         }
         Ok(())
     }
@@ -120,8 +137,12 @@ unsafe impl Sync for Divert {}
 
 impl Divert {
     pub fn open(lib: std::sync::Arc<WinDivertLib>, filter: &str, priority: i16, flags: u64) -> Result<Self> {
+        Self::open_layer(lib, filter, LAYER_NETWORK, priority, flags)
+    }
+
+    pub fn open_layer(lib: std::sync::Arc<WinDivertLib>, filter: &str, layer: u32, priority: i16, flags: u64) -> Result<Self> {
         let f = CString::new(filter)?;
-        let h = unsafe { (lib.open)(f.as_ptr(), LAYER_NETWORK, priority, flags) };
+        let h = unsafe { (lib.open)(f.as_ptr(), layer, priority, flags) };
         if h == INVALID_HANDLE || h.is_null() {
             let err = std::io::Error::last_os_error();
             let hint = match err.raw_os_error() {
@@ -339,6 +360,295 @@ pub fn hide_window(hwnd: isize) {
     }
 }
 
+// --------------------------------------------------- WFP ALE idle blocker
+
+/// User-mode Windows Filtering Platform (WFP) per-app outbound blocker using a
+/// **dynamic** BFE session (`FWPM_SESSION_FLAG_DYNAMIC`), so every filter is
+/// automatically removed by the OS if this process exits or crashes.
+pub mod wfp {
+    use anyhow::{bail, Result};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    const FWPM_SESSION_FLAG_DYNAMIC: u32 = 0x0000_0001;
+    const FWP_EMPTY: u32 = 0;
+    const FWP_BYTE_BLOB_TYPE: u32 = 12;
+    const FWP_MATCH_EQUAL: u32 = 0;
+    const FWP_ACTION_BLOCK: u32 = 0x0000_1001; // 0x1 | FWP_ACTION_FLAG_TERMINATING (0x1000)
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+    pub struct Guid {
+        pub data1: u32,
+        pub data2: u16,
+        pub data3: u16,
+        pub data4: [u8; 8],
+    }
+
+    pub const LAYER_ALE_AUTH_CONNECT_V4: Guid = Guid {
+        data1: 0xc38d57d1,
+        data2: 0x05a7,
+        data3: 0x4c33,
+        data4: [0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82],
+    };
+
+    pub const LAYER_ALE_AUTH_CONNECT_V6: Guid = Guid {
+        data1: 0x4a72393b,
+        data2: 0x319f,
+        data3: 0x44bc,
+        data4: [0x84, 0xc3, 0xba, 0x54, 0xdc, 0xb3, 0xb6, 0xb4],
+    };
+
+    pub const CONDITION_ALE_APP_ID: Guid = Guid {
+        data1: 0xd78e1e87,
+        data2: 0x8644,
+        data3: 0x4ea5,
+        data4: [0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71],
+    };
+
+    #[repr(C)]
+    struct FwpByteBlob {
+        size: u32,
+        data: *mut u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FwpValue0 {
+        r#type: u32,
+        val: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FwpConditionValue0 {
+        r#type: u32,
+        val: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FwpmDisplayData0 {
+        name: *mut u16,
+        description: *mut u16,
+    }
+
+    #[repr(C)]
+    struct FwpmSession0 {
+        session_key: Guid,
+        display_data: FwpmDisplayData0,
+        flags: u32,
+        txn_wait_timeout_ms: u32,
+        process_id: u32,
+        sid: *mut c_void,
+        username: *mut u16,
+        kernel_mode: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FwpmAction0 {
+        r#type: u32,
+        filter_type: Guid,
+    }
+
+    #[repr(C)]
+    struct FwpmFilterCondition0 {
+        field_key: Guid,
+        match_type: u32,
+        condition_value: FwpConditionValue0,
+    }
+
+    #[repr(C)]
+    struct FwpmFilter0 {
+        filter_key: Guid,
+        display_data: FwpmDisplayData0,
+        flags: u32,
+        provider_key: *mut Guid,
+        provider_data: FwpByteBlob,
+        layer_key: Guid,
+        sub_layer_key: Guid,
+        weight: FwpValue0,
+        num_filter_conditions: u32,
+        filter_condition: *mut FwpmFilterCondition0,
+        action: FwpmAction0,
+        context: Guid, // 16-byte union { u64 rawContext; GUID providerContextKey; } (8-byte aligned via preceding fields)
+        reserved: *mut Guid,
+        filter_id: u64,
+        effective_weight: FwpValue0,
+    }
+
+    // Verify exact Windows x64 ABI struct sizes against SDK 10.0.26100.0.
+    const _: () = assert!(std::mem::size_of::<Guid>() == 16);
+    const _: () = assert!(std::mem::size_of::<FwpByteBlob>() == 16);
+    const _: () = assert!(std::mem::size_of::<FwpValue0>() == 16);
+    const _: () = assert!(std::mem::size_of::<FwpConditionValue0>() == 16);
+    const _: () = assert!(std::mem::size_of::<FwpmAction0>() == 20);
+    const _: () = assert!(std::mem::size_of::<FwpmFilterCondition0>() == 40);
+
+    #[link(name = "fwpuclnt")]
+    unsafe extern "system" {
+        fn FwpmEngineOpen0(
+            server_name: *const u16,
+            authn_service: u32,
+            auth_identity: *const c_void,
+            session: *const FwpmSession0,
+            engine_handle: *mut *mut c_void,
+        ) -> u32;
+        fn FwpmEngineClose0(engine_handle: *mut c_void) -> u32;
+        fn FwpmTransactionBegin0(engine_handle: *mut c_void, flags: u32) -> u32;
+        fn FwpmTransactionCommit0(engine_handle: *mut c_void) -> u32;
+        fn FwpmTransactionAbort0(engine_handle: *mut c_void) -> u32;
+        fn FwpmFilterAdd0(
+            engine_handle: *mut c_void,
+            filter: *const FwpmFilter0,
+            sd: *const c_void,
+            id: *mut u64,
+        ) -> u32;
+        fn FwpmFilterDeleteById0(engine_handle: *mut c_void, id: u64) -> u32;
+        fn FwpmGetAppIdFromFileName0(file_name: *const u16, app_id: *mut *mut FwpByteBlob) -> u32;
+        fn FwpmFreeMemory0(p: *mut *mut c_void);
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn wide_path(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Resolve a file path to its WFP NT-device AppId byte blob (works without admin).
+    pub fn app_id_bytes(path: &Path) -> Result<Vec<u8>> {
+        let w = wide_path(path);
+        let mut blob: *mut FwpByteBlob = std::ptr::null_mut();
+        let rc = unsafe { FwpmGetAppIdFromFileName0(w.as_ptr(), &mut blob) };
+        if rc != 0 || blob.is_null() {
+            bail!("FwpmGetAppIdFromFileName0({}) failed: error {rc:#x}", path.display());
+        }
+        let bytes = unsafe {
+            let b = &*blob;
+            let slice = std::slice::from_raw_parts(b.data, b.size as usize);
+            let v = slice.to_vec();
+            let mut ptr = blob as *mut c_void;
+            FwpmFreeMemory0(&mut ptr);
+            v
+        };
+        Ok(bytes)
+    }
+
+    pub struct WfpAppBlocker {
+        engine: *mut c_void,
+        filter_ids: Vec<u64>,
+    }
+
+    unsafe impl Send for WfpAppBlocker {}
+
+    impl WfpAppBlocker {
+        pub fn open() -> Result<Self> {
+            let mut name = wide_z("SplitVPN Idle Guard");
+            let mut desc = wide_z("Dynamic WFP ALE block filters for selected apps while SplitVPN is idle");
+            let session = FwpmSession0 {
+                session_key: Guid::default(),
+                display_data: FwpmDisplayData0 { name: name.as_mut_ptr(), description: desc.as_mut_ptr() },
+                flags: FWPM_SESSION_FLAG_DYNAMIC,
+                txn_wait_timeout_ms: 5000,
+                process_id: 0,
+                sid: std::ptr::null_mut(),
+                username: std::ptr::null_mut(),
+                kernel_mode: 0,
+            };
+            let mut engine: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { FwpmEngineOpen0(std::ptr::null(), RPC_C_AUTHN_WINNT, std::ptr::null(), &session, &mut engine) };
+            if rc != 0 || engine.is_null() {
+                bail!("FwpmEngineOpen0 failed: error {rc:#x}");
+            }
+            Ok(Self { engine, filter_ids: Vec::new() })
+        }
+
+        /// Atomically add IPv4 + IPv6 ALE connect block filters for `app_path`.
+        pub fn block_app(&mut self, app_path: &Path) -> Result<()> {
+            let mut app_bytes = app_id_bytes(app_path)?;
+            let mut blob = FwpByteBlob { size: app_bytes.len() as u32, data: app_bytes.as_mut_ptr() };
+            let mut cond = FwpmFilterCondition0 {
+                field_key: CONDITION_ALE_APP_ID,
+                match_type: FWP_MATCH_EQUAL,
+                condition_value: FwpConditionValue0 { r#type: FWP_BYTE_BLOB_TYPE, val: (&mut blob as *mut FwpByteBlob).cast() },
+            };
+            let mut name = wide_z("SplitVPN Idle App Block");
+            let mut desc = wide_z("Blocks outbound connects for selected app while tunnel wakes");
+
+            let rc = unsafe { FwpmTransactionBegin0(self.engine, 0) };
+            if rc != 0 {
+                bail!("FwpmTransactionBegin0 failed: error {rc:#x}");
+            }
+            let mut added = Vec::with_capacity(2);
+            for layer in [LAYER_ALE_AUTH_CONNECT_V4, LAYER_ALE_AUTH_CONNECT_V6] {
+                let filter = FwpmFilter0 {
+                    filter_key: Guid::default(),
+                    display_data: FwpmDisplayData0 { name: name.as_mut_ptr(), description: desc.as_mut_ptr() },
+                    flags: 0,
+                    provider_key: std::ptr::null_mut(),
+                    provider_data: FwpByteBlob { size: 0, data: std::ptr::null_mut() },
+                    layer_key: layer,
+                    sub_layer_key: Guid::default(),
+                    weight: FwpValue0 { r#type: FWP_EMPTY, val: 0 },
+                    num_filter_conditions: 1,
+                    filter_condition: &mut cond,
+                    action: FwpmAction0 { r#type: FWP_ACTION_BLOCK, filter_type: Guid::default() },
+                    context: Guid::default(),
+                    reserved: std::ptr::null_mut(),
+                    filter_id: 0,
+                    effective_weight: FwpValue0 { r#type: FWP_EMPTY, val: 0 },
+                };
+                let mut id = 0u64;
+                let rc = unsafe { FwpmFilterAdd0(self.engine, &filter, std::ptr::null(), &mut id) };
+                if rc != 0 {
+                    unsafe { FwpmTransactionAbort0(self.engine) };
+                    bail!("FwpmFilterAdd0 failed: error {rc:#x}");
+                }
+                added.push(id);
+            }
+            let rc = unsafe { FwpmTransactionCommit0(self.engine) };
+            if rc != 0 {
+                unsafe { FwpmTransactionAbort0(self.engine) };
+                bail!("FwpmTransactionCommit0 failed: error {rc:#x}");
+            }
+            self.filter_ids.extend(added);
+            Ok(())
+        }
+
+        /// Atomically remove all installed filters in this session.
+        pub fn clear(&mut self) -> Result<()> {
+            if self.filter_ids.is_empty() {
+                return Ok(());
+            }
+            let rc = unsafe { FwpmTransactionBegin0(self.engine, 0) };
+            if rc != 0 {
+                bail!("FwpmTransactionBegin0 (clear) failed: error {rc:#x}");
+            }
+            for id in self.filter_ids.drain(..) {
+                let _ = unsafe { FwpmFilterDeleteById0(self.engine, id) };
+            }
+            let rc = unsafe { FwpmTransactionCommit0(self.engine) };
+            if rc != 0 {
+                unsafe { FwpmTransactionAbort0(self.engine) };
+                bail!("FwpmTransactionCommit0 (clear) failed: error {rc:#x}");
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for WfpAppBlocker {
+        fn drop(&mut self) {
+            let _ = self.clear();
+            unsafe { FwpmEngineClose0(self.engine) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +685,21 @@ mod tests {
     fn missing_windivert_is_a_clear_error() {
         let err = WinDivertLib::load(Path::new(r"C:\definitely\not\here")).err().unwrap();
         assert!(err.to_string().contains("WinDivert64.sys"));
+    }
+
+    #[test]
+    fn wfp_app_id_resolves_current_exe_without_admin() {
+        let exe = std::env::current_exe().unwrap();
+        let bytes = wfp::app_id_bytes(&exe).expect("FwpmGetAppIdFromFileName0 on own exe");
+        assert!(bytes.len() > 16, "NT device path blob should be non-empty");
+    }
+
+    #[test]
+    fn socket_layer_filter_compiles() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("debug");
+        let Ok(lib) = WinDivertLib::load(&dir) else {
+            return;
+        };
+        lib.check_filter_layer("event == CONNECT or event == BIND", LAYER_SOCKET).unwrap();
     }
 }

@@ -281,4 +281,18 @@ mod tests {
         v6[40..42].copy_from_slice(&40000u16.to_be_bytes());
         assert_eq!(r.outbound(&mut v6, 7, 1, &mut o, Instant::now()), Action::Pass);
     }
+
+    #[test]
+    fn ipv6_with_extension_headers_from_selected_app_is_dropped() {
+        let mut r = router(false);
+        let mut o = Fake { ports: vec![50000], calls: 0 };
+        // IPv6 + Destination Options (60, 8 bytes) + TCP
+        let mut v6 = vec![0u8; 40 + 8 + 20];
+        v6[0] = 0x60;
+        v6[6] = 60; // Destination Options
+        v6[40] = PROTO_TCP;
+        v6[41] = 0; // 8 bytes
+        v6[48..50].copy_from_slice(&50000u16.to_be_bytes());
+        assert_eq!(r.outbound(&mut v6, 7, 1, &mut o, Instant::now()), Action::Drop);
+    }
 }

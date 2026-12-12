@@ -229,8 +229,9 @@ impl Drop for Engine {
 }
 
 fn rand_index() -> u32 {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    (t.subsec_nanos() ^ std::process::id().rotate_left(16)) >> 8
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
+    u32::from_ne_bytes(bytes) >> 8
 }
 
 fn capture_loop(s: Arc<Shared>, mut owners: OsOwners) {
@@ -376,6 +377,21 @@ mod tests {
         };
         lib.check_filter(&capture_filter(Ipv4Addr::new(162, 159, 192, 1), 2408)).unwrap();
         assert!(lib.check_filter("outbound and bogus.field == 1").is_err());
+    }
+
+    #[test]
+    fn rand_index_produces_high_entropy_24_bit_values() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let idx = rand_index();
+            assert!(idx < (1 << 24), "boringtun expects a 24-bit sender index, got {idx:#x}");
+            seen.insert(idx);
+        }
+        assert!(
+            seen.len() >= 60,
+            "expected high-entropy CSPRNG sender indices in tight loop, got only {} distinct values",
+            seen.len()
+        );
     }
 }
 

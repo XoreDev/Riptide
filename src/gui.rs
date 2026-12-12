@@ -17,6 +17,63 @@ struct RunningApp {
     path: PathBuf,
 }
 
+type PrepMsg = (u64, Result<WgConfig, String>);
+
+/// Tracks in-flight async config preparation with a monotonic generation ID so
+/// completions from superseded configs (e.g., user switched profile or clicked
+/// Disconnect mid-probe) are discarded instead of starting a stale engine.
+struct PrepTracker {
+    generation: u64,
+    pending: Option<mpsc::Receiver<PrepMsg>>,
+}
+
+impl PrepTracker {
+    fn new() -> Self {
+        Self { generation: 0, pending: None }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Advance the generation and drop any in-flight receiver so stale work
+    /// cannot apply after a disconnect or config switch.
+    fn invalidate(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.generation
+    }
+
+    /// Begin a new preparation attempt and return `(generation, sender)`.
+    fn begin(&mut self) -> (u64, mpsc::Sender<PrepMsg>) {
+        let req_gen = self.invalidate();
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        (req_gen, tx)
+    }
+
+    /// Poll for completion, discarding any result whose generation does not
+    /// match the current generation.
+    fn poll(&mut self) -> Option<Result<WgConfig, String>> {
+        let rx = self.pending.as_ref()?;
+        match rx.try_recv() {
+            Ok((req_gen, res)) => {
+                self.pending = None;
+                if req_gen == self.generation {
+                    Some(res)
+                } else {
+                    None
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                None
+            }
+        }
+    }
+}
+
 pub struct App {
     settings: Settings,
     settings_path: PathBuf,
@@ -33,8 +90,8 @@ pub struct App {
     ctx: egui::Context,
     /// WARP config from the last successful preparation (reused on reconnect).
     warp_config: Option<WgConfig>,
-    /// Background WARP registration / server test in progress.
-    preparing: Option<mpsc::Receiver<Result<WgConfig, String>>>,
+    /// Background WARP registration / server test in progress (generation-guarded).
+    prep: PrepTracker,
     prep_status: Arc<Mutex<String>>,
 }
 
@@ -85,7 +142,7 @@ impl App {
             _tray: tray,
             ctx: cc.egui_ctx.clone(),
             warp_config: None,
-            preparing: None,
+            prep: PrepTracker::new(),
             prep_status: Arc::new(Mutex::new(String::new())),
         };
         app.reload_config();
@@ -206,7 +263,7 @@ impl App {
             return;
         }
         // Registration and the server test take a few seconds: run them off the UI thread.
-        let (tx, rx) = mpsc::channel();
+        let (req_gen, tx) = self.prep.begin();
         let (status, ctx) = (self.prep_status.clone(), self.ctx.clone());
         *status.lock().unwrap() = "Preparing…".into();
         std::thread::spawn(move || {
@@ -215,26 +272,21 @@ impl App {
                 ctx.request_repaint();
             };
             let r = crate::warp::prepare(&crate::warp::account_path(), true, &report).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(r);
+            let _ = tx.send((req_gen, r));
             ctx.request_repaint();
         });
-        self.preparing = Some(rx);
     }
 
     fn poll_preparing(&mut self) {
-        let Some(rx) = &self.preparing else { return };
-        match rx.try_recv() {
-            Ok(Ok(cfg)) => {
-                self.preparing = None;
+        match self.prep.poll() {
+            Some(Ok(cfg)) => {
                 self.warp_config = Some(cfg.clone());
                 self.start_engine(&cfg);
             }
-            Ok(Err(e)) => {
-                self.preparing = None;
+            Some(Err(e)) => {
                 self.error = Some(e);
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => self.preparing = None,
+            None => {}
         }
     }
 
@@ -253,6 +305,7 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.prep.invalidate();
         if let Some(e) = self.engine.take() {
             e.stop();
         }
@@ -331,7 +384,7 @@ impl eframe::App for App {
             self.poll_preparing();
             ui.horizontal(|ui| {
                 let connected = self.engine.is_some();
-                let busy = self.preparing.is_some();
+                let busy = self.prep.is_busy();
                 let label = if connected { "Disconnect" } else if busy { "Connecting…" } else { "Connect" };
                 if ui.add_enabled(!busy, egui::Button::new(label).min_size(egui::vec2(120.0, 30.0))).clicked() {
                     if connected {
@@ -342,7 +395,7 @@ impl eframe::App for App {
                     }
                 }
             });
-            if self.preparing.is_some() {
+            if self.prep.is_busy() {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(self.prep_status.lock().unwrap().clone());
@@ -438,6 +491,7 @@ impl eframe::App for App {
                 }
                 let mut own = self.settings.use_own_config;
                 if ui.checkbox(&mut own, "Use my own WireGuard .conf instead of Cloudflare WARP").changed() {
+                    self.prep.invalidate();
                     self.settings.use_own_config = own;
                     self.save();
                     self.restart_if_connected();
@@ -451,6 +505,7 @@ impl eframe::App for App {
                         if ui.button("Choose .conf…").clicked()
                             && let Some(p) = rfd::FileDialog::new().add_filter("WireGuard config", &["conf"]).pick_file()
                         {
+                            self.prep.invalidate();
                             self.settings.config_path = Some(p);
                             self.save();
                             self.reload_config();
@@ -485,4 +540,48 @@ pub fn run() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("splitvpn", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg(endpoint: &str) -> WgConfig {
+        WgConfig::parse(&format!(
+            "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\n\
+             Address = 10.64.12.7/32\n[Peer]\n\
+             PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n\
+             AllowedIPs = 0.0.0.0/0\nEndpoint = {endpoint}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn stale_preparation_is_discarded_after_invalidation_or_switch() {
+        let mut tracker = PrepTracker::new();
+        let (gen_a, tx_a) = tracker.begin();
+        assert!(tracker.is_busy());
+
+        // User switches profile / disconnects before A finishes.
+        tracker.invalidate();
+        assert!(!tracker.is_busy());
+        let _ = tx_a.send((gen_a, Ok(sample_cfg("127.0.0.1:51820"))));
+        assert!(tracker.poll().is_none(), "invalidated prep must not deliver stale config");
+
+        // Start B; even if a stale generation tag arrives on B's channel, discard it.
+        let (gen_b, tx_b) = tracker.begin();
+        assert_ne!(gen_a, gen_b);
+        tx_b.send((gen_a, Ok(sample_cfg("127.0.0.1:51820")))).unwrap();
+        assert!(tracker.poll().is_none(), "mismatched generation must be discarded");
+    }
+
+    #[test]
+    fn active_preparation_delivers_matching_generation() {
+        let mut tracker = PrepTracker::new();
+        let (gen_b, tx_b) = tracker.begin();
+        tx_b.send((gen_b, Ok(sample_cfg("127.0.0.1:51821")))).unwrap();
+        let cfg = tracker.poll().expect("matching generation delivered").unwrap();
+        assert_eq!(cfg.endpoint, "127.0.0.1:51821");
+        assert!(!tracker.is_busy());
+    }
 }
