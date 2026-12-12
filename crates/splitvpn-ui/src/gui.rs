@@ -16,6 +16,9 @@ use crate::theme::{self, Palette, ThemeMode};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
 use splitvpn_core::ipc::{IpcClient, IpcRequest, IpcResponse, MAX_CONFIG_TEXT_BYTES, PIPE_NAME};
 use splitvpn_core::receipts::{DecisionReason, DecisionReceipt, Disposition, RulePreview};
+use splitvpn_core::rehearsal::{
+    self, ActiveTrialInfo, ProposedRuleChange, RehearsalReport, RouteOutcome,
+};
 use splitvpn_core::rules;
 use splitvpn_core::state::{
     DataPathState, EnforcementState, HandshakeState, OverrideMode, ServiceState, TrayVisualState,
@@ -30,11 +33,13 @@ pub enum DemoScenario {
     Protected,
     RecoveryBlocked,
     UnknownState,
+    Rehearse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailTab {
     SelectedApp,
+    Rehearse,
     Receipts,
     Profile,
     RouteCheck,
@@ -68,6 +73,8 @@ pub struct App {
     filter: String,
     selected_app_idx: Option<usize>,
     rule_preview: Option<RulePreview>,
+    rehearsal_change: Option<ProposedRuleChange>,
+    rehearsal_report: Option<RehearsalReport>,
     active_tab: DetailTab,
     globe: GlobeView,
     icons: IconCache,
@@ -90,6 +97,8 @@ impl App {
             filter: String::new(),
             selected_app_idx: Some(0),
             rule_preview: None,
+            rehearsal_change: None,
+            rehearsal_report: None,
             active_tab: DetailTab::SelectedApp,
             globe: GlobeView::default(),
             icons: IconCache::default(),
@@ -108,7 +117,7 @@ impl App {
         let discord = PathBuf::from(r"C:\Users\Owner\AppData\Local\Discord\app-1.0.9267\Discord.exe");
         let opera = PathBuf::from(r"C:\Users\Owner\AppData\Local\Programs\Opera GX\120.0.5543.204\opera.exe");
         let (enforcement, handshake, data_path, endpoint, last_error): (_, _, _, _, Option<String>) = match scenario {
-            DemoScenario::Protected => (
+            DemoScenario::Protected | DemoScenario::Rehearse => (
                 EnforcementState::Capturing { active_apps: vec!["Discord.exe".into()] },
                 HandshakeState::Established { age_secs: 14, peer_endpoint: "185.159.157.2:51820".into() },
                 DataPathState::Verified {
@@ -151,6 +160,14 @@ impl App {
             use_own_config: true,
             config_name: Some("proton-free-nl.conf".into()),
             last_error,
+            active_trial: if scenario == DemoScenario::Rehearse {
+                Some(ActiveTrialInfo {
+                    remaining_secs: 54,
+                    summary: "Add opera.exe to protected apps".into(),
+                })
+            } else {
+                None
+            },
             ..Default::default()
         });
         self.receipts = vec![
@@ -187,6 +204,21 @@ impl App {
             survives_updates: true,
             matched_executables: vec![discord],
         });
+        if scenario == DemoScenario::Rehearse {
+            let spotify = PathBuf::from(r"C:\Users\Owner\AppData\Roaming\Spotify\Spotify.exe");
+            let change = ProposedRuleChange::AddApp { path: spotify };
+            if let Some(st) = &self.state {
+                let samples = rehearsal::build_local_samples(&st.apps, &change, &self.receipts);
+                self.rehearsal_report = Some(rehearsal::rehearse_policy(
+                    &st.apps,
+                    st.tunnel_dns,
+                    &change,
+                    &samples,
+                ));
+                self.rehearsal_change = Some(change);
+            }
+            self.active_tab = DetailTab::Rehearse;
+        }
         self.globe.focus_on(&GeoPoint { label: "Focus".into(), lat_deg: 36.0, lon_deg: 32.0 });
     }
 
@@ -204,6 +236,9 @@ impl App {
             }
             Ok(IpcResponse::RulePreview { preview }) => {
                 self.rule_preview = Some(preview);
+            }
+            Ok(IpcResponse::Rehearsal { report }) => {
+                self.rehearsal_report = Some(report);
             }
             Ok(IpcResponse::SupportBundle { redacted_json }) => {
                 let out = std::env::temp_dir().join("splitvpn-support-redacted.json");
@@ -288,6 +323,24 @@ impl App {
                 }]
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn start_rehearsal(&mut self, change: ProposedRuleChange) {
+        self.rehearsal_change = Some(change.clone());
+        self.active_tab = DetailTab::Rehearse;
+        if self.demo.is_some() {
+            if let Some(st) = &self.state {
+                let samples = rehearsal::build_local_samples(&st.apps, &change, &self.receipts);
+                self.rehearsal_report = Some(rehearsal::rehearse_policy(
+                    &st.apps,
+                    st.tunnel_dns,
+                    &change,
+                    &samples,
+                ));
+            }
+        } else {
+            self.send(IpcRequest::RehearseChange { change });
         }
     }
 
@@ -629,6 +682,34 @@ impl eframe::App for App {
                         return;
                     };
 
+                    // Ticket 7: Active timed rule trial banner with 1-click Undo / Keep.
+                    if let Some(trial) = &st.active_trial {
+                        egui::Frame::new()
+                            .fill(pal.surface)
+                            .stroke(Stroke::new(1.5, pal.warning))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Rule trial active ({}s left): {}",
+                                            trial.remaining_secs, trial.summary
+                                        ))
+                                        .strong()
+                                        .color(pal.warning),
+                                    );
+                                    if ui.button("Undo now").clicked() {
+                                        self.send(IpcRequest::UndoTrial);
+                                    }
+                                    if ui.button("Keep permanently").clicked() {
+                                        self.send(IpcRequest::CommitTrial);
+                                    }
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
+
                     // Verdict + primary mode controls.
                     let v = st.tray_visual();
                     let vc = status_color(v, pal);
@@ -724,6 +805,7 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         for (tab, label) in [
                             (DetailTab::SelectedApp, "App rule"),
+                            (DetailTab::Rehearse, "Rehearse rule"),
                             (DetailTab::Receipts, "Why direct? (Receipts)"),
                             (DetailTab::Profile, "WireGuard profile"),
                             (DetailTab::RouteCheck, "Check my routes"),
@@ -741,6 +823,7 @@ impl eframe::App for App {
 
                     match self.active_tab {
                         DetailTab::SelectedApp => self.show_selected_app_tab(ui, &st, pal),
+                        DetailTab::Rehearse => self.show_rehearse_tab(ui, &st, pal),
                         DetailTab::Receipts => self.show_receipts_tab(ui, pal),
                         DetailTab::Profile => self.show_profile_tab(ui, &st, pal),
                         DetailTab::RouteCheck => self.show_route_check_tab(ui, pal),
@@ -786,11 +869,142 @@ impl App {
             );
         }
         ui.add_space(10.0);
-        if ui.button(format!("Remove {} from protected list", file_name(&path))).clicked() {
-            let mut apps = st.apps.clone();
-            apps.remove(idx);
-            self.selected_app_idx = if apps.is_empty() { None } else { Some(0) };
-            self.send(IpcRequest::SetApps { apps });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(format!("Rehearse removing {}", file_name(&path))).clicked() {
+                self.start_rehearsal(ProposedRuleChange::RemoveApp { path: path.clone() });
+            }
+            if ui.button(format!("Remove {} immediately", file_name(&path))).clicked() {
+                let mut apps = st.apps.clone();
+                apps.remove(idx);
+                self.selected_app_idx = if apps.is_empty() { None } else { Some(0) };
+                self.send(IpcRequest::SetApps { apps });
+            }
+        });
+    }
+
+    fn show_rehearse_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
+        ui.label(
+            RichText::new("Rehearse a Rule: compare Current vs Proposed policy side by side. Zero packets are sent and live rules stay untouched until you Start Trial or Apply.")
+                .small()
+                .color(pal.text_secondary),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Rehearse adding an .exe...").clicked()
+                && let Some(p) = rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()
+            {
+                self.start_rehearsal(ProposedRuleChange::AddApp { path: p });
+            }
+            let dns_lbl = if st.tunnel_dns {
+                "Rehearse turning DNS redirect OFF"
+            } else {
+                "Rehearse turning DNS redirect ON"
+            };
+            if ui.button(dns_lbl).clicked() {
+                self.start_rehearsal(ProposedRuleChange::SetTunnelDns { enabled: !st.tunnel_dns });
+            }
+            if let Some(first_running) = self.running.first().map(|r| r.path.clone())
+                && ui.button(format!("Rehearse adding {}", file_name(&first_running))).clicked()
+            {
+                self.start_rehearsal(ProposedRuleChange::AddApp { path: first_running });
+            }
+        });
+        ui.add_space(8.0);
+
+        let Some(report) = self.rehearsal_report.clone() else {
+            ui.label(
+                RichText::new("Pick any candidate rule change above to replay local traffic samples side by side.")
+                    .color(pal.text_secondary),
+            );
+            return;
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&report.change_summary).strong().color(pal.text_primary));
+            ui.label(
+                RichText::new(format!(
+                    "| {} decision(s) change | {} network packets sent",
+                    report.changed_count, report.network_packets_sent
+                ))
+                .monospace()
+                .small()
+                .color(pal.accent),
+            );
+        });
+        if let Some(note) = &report.unobserved_note {
+            ui.label(RichText::new(note).small().color(pal.warning));
+        }
+        ui.add_space(6.0);
+
+        let outcome_color = |o: RouteOutcome| -> egui::Color32 {
+            match o {
+                RouteOutcome::Tunnel => pal.protected,
+                RouteOutcome::Direct => pal.text_secondary,
+                RouteOutcome::BlockedIpv6 => pal.blocked,
+                RouteOutcome::Unknown => pal.warning,
+            }
+        };
+
+        for (i, row) in report.rows.iter().enumerate() {
+            let is_first = report.first_change_idx == Some(i);
+            let border = if is_first {
+                Stroke::new(1.5, pal.accent)
+            } else if row.changed {
+                Stroke::new(1.0, pal.warning)
+            } else {
+                Stroke::new(1.0, pal.border)
+            };
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(border)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&row.sample_label).strong().color(pal.text_primary));
+                        if is_first {
+                            ui.label(RichText::new("[First changed decision]").small().strong().color(pal.accent));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Current:").small().color(pal.text_secondary));
+                        ui.label(RichText::new(row.current.label()).monospace().strong().color(outcome_color(row.current)));
+                        ui.label(RichText::new("->  Proposed:").small().color(pal.text_secondary));
+                        ui.label(RichText::new(row.proposed.label()).monospace().strong().color(outcome_color(row.proposed)));
+                    });
+                    ui.label(RichText::new(&row.reason).small().color(pal.text_secondary));
+                });
+            ui.add_space(4.0);
+        }
+
+        if let Some(change) = self.rehearsal_change.clone() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if pill_button(ui, true, "Start 60s trial (auto-undo)", pal).clicked() {
+                    self.send(IpcRequest::StartTrial { change: change.clone(), duration_secs: 60 });
+                }
+                if ui.button("Apply permanently").clicked() {
+                    let (apps, dns) = change.apply_to(&st.apps, st.tunnel_dns);
+                    if apps != st.apps {
+                        self.send(IpcRequest::SetApps { apps });
+                    }
+                    if dns != st.tunnel_dns {
+                        self.send(IpcRequest::SetConfig {
+                            use_own_config: st.use_own_config,
+                            config_name: st.config_name.clone(),
+                            config_text: None,
+                            tunnel_dns: dns,
+                            warp_tos_accepted: st.warp_tos_accepted,
+                        });
+                    }
+                    self.rehearsal_change = None;
+                    self.rehearsal_report = None;
+                }
+                if ui.button("Discard").clicked() {
+                    self.rehearsal_change = None;
+                    self.rehearsal_report = None;
+                }
+            });
         }
     }
 

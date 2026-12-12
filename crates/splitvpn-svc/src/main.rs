@@ -11,6 +11,7 @@ use splitvpn_core::ipc::{
     MAX_CONFIG_TEXT_BYTES, PIPE_NAME, SERVICE_PIPE_SDDL,
 };
 use splitvpn_core::receipts;
+use splitvpn_core::rehearsal::{self, TimedTrialTracker};
 use splitvpn_core::rules::{self, AppRules, Settings};
 use splitvpn_core::state::{
     AutoConnectController, DataPathState, DesiredEngine, EnforcementState, HandshakeState,
@@ -59,6 +60,7 @@ struct ServiceRuntime {
     verified_at: Option<Instant>,
     active_apps: Vec<String>,
     grace_remaining: Option<u64>,
+    trial: TimedTrialTracker,
     windivert_dir: PathBuf,
     data_root: PathBuf,
     stop_flag: Arc<AtomicBool>,
@@ -99,6 +101,7 @@ impl ServiceRuntime {
             verified_at: None,
             active_apps: Vec::new(),
             grace_remaining: None,
+            trial: TimedTrialTracker::default(),
             windivert_dir,
             data_root,
             stop_flag,
@@ -162,6 +165,7 @@ impl ServiceRuntime {
         self.cached_own = None;
         self.cached_warp = None;
         self.active_apps.clear();
+        self.trial = TimedTrialTracker::default();
         self.settings = Settings { tunnel_dns: false, ..Default::default() };
         self.ctrl.set_override(OverrideMode::AutoConnect);
     }
@@ -361,6 +365,16 @@ impl ServiceRuntime {
     }
 
     fn reconcile(&mut self, now: Instant) {
+        // Ticket 7: auto-revert any expired timed rule trial before reconciling.
+        if let Some((prev_apps, prev_dns)) = self.trial.poll_expired(now) {
+            self.settings.apps = prev_apps;
+            self.settings.tunnel_dns = prev_dns;
+            self.save_user_settings();
+            if self.engine.is_some() {
+                self.ensure_idle_guard();
+                self.stop_engine();
+            }
+        }
         let (desired, grace_rem) =
             self.ctrl.evaluate(self.settings.apps.len(), self.active_apps.len(), now);
         self.grace_remaining = grace_rem;
@@ -469,6 +483,7 @@ impl ServiceRuntime {
             preparing_status: prep_status,
             last_error: eng_err.or_else(|| self.last_error.clone()),
             owner_sid: self.owner_sid.clone(),
+            active_trial: self.trial.info(now),
         }
     }
 
@@ -618,6 +633,72 @@ impl ServiceRuntime {
                     return IpcResponse::Error { code: ErrorCode::InvalidRequest, message: e.to_string() };
                 }
                 IpcResponse::RulePreview { preview: receipts::preview_rule_matches(&path) }
+            }
+            IpcRequest::RehearseChange { change } => {
+                let receipts_now = self.engine.as_ref().map(|e| e.receipts()).unwrap_or_default();
+                let samples = rehearsal::build_local_samples(&self.settings.apps, &change, &receipts_now);
+                let report = rehearsal::rehearse_policy(
+                    &self.settings.apps,
+                    self.settings.tunnel_dns,
+                    &change,
+                    &samples,
+                );
+                IpcResponse::Rehearsal { report }
+            }
+            IpcRequest::StartTrial { change, duration_secs } => {
+                let (next_apps, next_dns) = change.apply_to(&self.settings.apps, self.settings.tunnel_dns);
+                if next_dns && !self.settings.tunnel_dns && !caller.is_admin {
+                    return IpcResponse::Error {
+                        code: ErrorCode::AccessDenied,
+                        message: "Enabling machine-wide DNS tunnelling requires administrator privileges.".into(),
+                    };
+                }
+                if next_apps.len() > MAX_APPS_COUNT {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("At most {MAX_APPS_COUNT} app rules are allowed."),
+                    };
+                }
+                for p in &next_apps {
+                    if let Err(e) = win::validate_local_exe_path(p, caller.is_admin) {
+                        return IpcResponse::Error { code: ErrorCode::InvalidRequest, message: e.to_string() };
+                    }
+                }
+                let now = Instant::now();
+                self.trial.start(
+                    self.settings.apps.clone(),
+                    self.settings.tunnel_dns,
+                    duration_secs,
+                    change.summary(),
+                    now,
+                );
+                self.settings.apps = next_apps;
+                self.settings.tunnel_dns = next_dns;
+                self.save_user_settings();
+                if self.engine.is_some() {
+                    self.ensure_idle_guard();
+                    self.stop_engine();
+                }
+                self.reconcile(now);
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::UndoTrial => {
+                if let Some((prev_apps, prev_dns)) = self.trial.undo() {
+                    self.settings.apps = prev_apps;
+                    self.settings.tunnel_dns = prev_dns;
+                    self.save_user_settings();
+                    if self.engine.is_some() {
+                        self.ensure_idle_guard();
+                        self.stop_engine();
+                    }
+                    self.reconcile(Instant::now());
+                }
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::CommitTrial => {
+                self.trial.commit();
+                self.save_user_settings();
+                IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::ExportRedactedSupport => {
                 let bundle = serde_json::json!({

@@ -4,6 +4,7 @@ pub mod flows;
 pub mod ipc;
 pub mod packet;
 pub mod receipts;
+pub mod rehearsal;
 pub mod router;
 pub mod rules;
 pub mod state;

@@ -19,6 +19,7 @@
 //! - Length-prefixed frames hard-capped at 64 KiB before allocation.
 
 use crate::receipts::{DecisionReceipt, RulePreview};
+use crate::rehearsal::{ProposedRuleChange, RehearsalReport};
 use crate::state::{OverrideMode, ServiceState};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,15 @@ pub enum IpcRequest {
     PreviewRule {
         path: PathBuf,
     },
+    RehearseChange {
+        change: ProposedRuleChange,
+    },
+    StartTrial {
+        change: ProposedRuleChange,
+        duration_secs: u64,
+    },
+    UndoTrial,
+    CommitTrial,
     ExportRedactedSupport,
     ShutdownService,
 }
@@ -98,6 +108,9 @@ pub enum IpcResponse {
     },
     RulePreview {
         preview: RulePreview,
+    },
+    Rehearsal {
+        report: RehearsalReport,
     },
     SupportBundle {
         redacted_json: String,
@@ -182,6 +195,10 @@ pub fn authorize_request(
         IpcRequest::GetState
         | IpcRequest::GetReceipts
         | IpcRequest::PreviewRule { .. }
+        | IpcRequest::RehearseChange { .. }
+        | IpcRequest::StartTrial { .. }
+        | IpcRequest::UndoTrial
+        | IpcRequest::CommitTrial
         | IpcRequest::ExportRedactedSupport
         | IpcRequest::SetOverride { .. }
         | IpcRequest::SetApps { .. }

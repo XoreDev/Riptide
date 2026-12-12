@@ -23,6 +23,7 @@ fn main() {
                 demo = match it.next().as_deref() {
                     Some("recovery") => Some(gui::DemoScenario::RecoveryBlocked),
                     Some("unknown") => Some(gui::DemoScenario::UnknownState),
+                    Some("rehearse") => Some(gui::DemoScenario::Rehearse),
                     _ => Some(gui::DemoScenario::Protected),
                 };
             }

@@ -5,6 +5,7 @@
 //! v0.1 mismatch where the tray turned green immediately on `Engine::start`
 //! while the window checked handshake age.
 
+use crate::rehearsal::ActiveTrialInfo;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -94,6 +95,7 @@ pub struct ServiceState {
     pub preparing_status: Option<String>,
     pub last_error: Option<String>,
     pub owner_sid: Option<String>,
+    pub active_trial: Option<ActiveTrialInfo>,
 }
 
 impl ServiceState {
