@@ -29,6 +29,7 @@ const SWEEP_BUDGET_PER_TICK: usize = 64;
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub handshake_age: Option<Duration>,
+    pub rtt_ms: Option<u32>,
     pub tx_bytes: usize,
     pub rx_bytes: usize,
     pub flows: usize,
@@ -256,10 +257,11 @@ impl Engine {
     }
 
     pub fn stats(&self) -> Stats {
-        let (hs, tx, rx, _, _) = self.shared.tunn.lock().unwrap().stats();
+        let (hs, tx, rx, _, rtt_ms) = self.shared.tunn.lock().unwrap().stats();
         let r = self.shared.router.lock().unwrap();
         Stats {
             handshake_age: hs,
+            rtt_ms,
             tx_bytes: tx,
             rx_bytes: rx,
             flows: r.flows.len(),

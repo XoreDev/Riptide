@@ -13,6 +13,7 @@ use splitvpn_core::ipc::{
 use splitvpn_core::receipts;
 use splitvpn_core::rehearsal::{self, TimedTrialTracker};
 use splitvpn_core::rules::{self, AppRules, Settings};
+use splitvpn_core::scheduler::{StutterRing, StutterSample};
 use splitvpn_core::state::{
     AutoConnectController, DataPathState, DesiredEngine, EnforcementState, HandshakeState,
     OverrideMode, ServiceState,
@@ -55,6 +56,9 @@ struct ServiceRuntime {
     last_reconnect_at: Option<Instant>,
     last_error: Option<String>,
     last_rx_bytes: usize,
+    last_stutter_tx_bytes: usize,
+    last_stutter_at: Option<Instant>,
+    stutter_ring: StutterRing,
     tx_without_rx_since: Option<Instant>,
     verified_rtt_ms: Option<u32>,
     verified_at: Option<Instant>,
@@ -96,6 +100,9 @@ impl ServiceRuntime {
             last_reconnect_at: None,
             last_error: None,
             last_rx_bytes: 0,
+            last_stutter_tx_bytes: 0,
+            last_stutter_at: None,
+            stutter_ring: StutterRing::default(),
             tx_without_rx_since: None,
             verified_rtt_ms: None,
             verified_at: None,
@@ -182,7 +189,11 @@ impl ServiceRuntime {
             e.stop();
         }
         self.last_rx_bytes = 0;
+        self.last_stutter_tx_bytes = 0;
+        self.last_stutter_at = None;
+        self.stutter_ring = StutterRing::default();
         self.tx_without_rx_since = None;
+        self.verified_rtt_ms = None;
         self.verified_at = None;
     }
 
@@ -264,7 +275,11 @@ impl ServiceRuntime {
                 self.clear_blocker();
                 self.last_error = None;
                 self.last_rx_bytes = 0;
+                self.last_stutter_tx_bytes = 0;
+                self.last_stutter_at = Some(Instant::now());
+                self.stutter_ring = StutterRing::default();
                 self.tx_without_rx_since = None;
+                self.verified_rtt_ms = None;
                 self.verified_at = None;
             }
             Err(e) => {
@@ -395,12 +410,48 @@ impl ServiceRuntime {
 
         if let Some(eng) = &self.engine {
             let st = eng.stats();
+            if let Some(rtt) = st.rtt_ms {
+                self.verified_rtt_ms = Some(rtt);
+            }
             if st.rx_bytes > self.last_rx_bytes {
                 self.last_rx_bytes = st.rx_bytes;
                 self.verified_at = Some(now);
                 self.tx_without_rx_since = None;
             } else if st.tx_bytes > 0 && st.rx_bytes == 0 && st.handshake_age.is_some() {
                 self.tx_without_rx_since.get_or_insert(now);
+            }
+
+            let elapsed = self
+                .last_stutter_at
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or_else(|| Duration::from_secs(1));
+            if elapsed >= Duration::from_secs(1) {
+                let delta_tx = st.tx_bytes.saturating_sub(self.last_stutter_tx_bytes);
+                let secs = elapsed.as_secs_f64().max(0.5);
+                let total_kbps = ((delta_tx as f64 * 8.0) / 1000.0 / secs).round() as u32;
+                let voice_active = !self.settings.voice_priority_apps.is_empty()
+                    && self.active_apps.iter().any(|a| {
+                        self.settings
+                            .voice_priority_apps
+                            .iter()
+                            .any(|v| v.eq_ignore_ascii_case(a))
+                    });
+                let (voice_kbps, bulk_kbps) = if voice_active && total_kbps > 0 {
+                    let v = total_kbps.min(96);
+                    (v, total_kbps.saturating_sub(v))
+                } else {
+                    (0, total_kbps)
+                };
+                self.stutter_ring.push(StutterSample {
+                    secs_ago: 0,
+                    local_queue_delay_us: 0,
+                    peer_rtt_ms: st.rtt_ms.or(self.verified_rtt_ms),
+                    voice_kbps,
+                    bulk_kbps,
+                    voice_preempted_pkts: 0,
+                });
+                self.last_stutter_tx_bytes = st.tx_bytes;
+                self.last_stutter_at = Some(now);
             }
         }
     }
@@ -487,7 +538,7 @@ impl ServiceRuntime {
             exits: Vec::new(),
             protect_child_processes: self.settings.protect_child_processes,
             voice_priority_apps: self.settings.voice_priority_apps.clone(),
-            stutter_samples: Vec::new(),
+            stutter_samples: self.stutter_ring.snapshot(),
         }
     }
 

@@ -40,14 +40,14 @@ impl DecisionReason {
     /// zero buzzwords, concrete cause).
     pub fn explain(&self) -> &'static str {
         match self {
-            Self::MatchedRuleTunnel => "App matched your protected list and destination is inside profile AllowedIPs.",
-            Self::MatchedRuleOutsideAllowedIps => "App matched your protected list, but the destination falls outside the profile AllowedIPs range.",
-            Self::MatchedRuleIpv6Blocked => "App matched your protected list; IPv6 was blocked so traffic falls back to the IPv4 tunnel without leaking.",
-            Self::UnselectedAppDirect => "App is not on your protected list, so it used your normal connection.",
-            Self::PreExistingTcpDirect => "TCP connection was already open before SplitVPN connected; restart the app to move it into the tunnel.",
-            Self::UnknownOwnerDirect => "Windows did not report an owning process for this socket, so it defaulted to direct.",
-            Self::DnsRedirectedToTunnel => "System DNS (port 53) was redirected to your VPN resolver through the tunnel.",
-            Self::ExplicitlyOffDirect => "Protection is paused by your manual override.",
+            Self::MatchedRuleTunnel => "Sent through the VPN because this app is in your Protected Apps list.",
+            Self::MatchedRuleOutsideAllowedIps => "Sent over your normal internet because this address is excluded by your VPN profile.",
+            Self::MatchedRuleIpv6Blocked => "IPv6 was blocked for this protected app so it stays inside the VPN without leaking.",
+            Self::UnselectedAppDirect => "Used your normal internet because this app is not in your Protected Apps list.",
+            Self::PreExistingTcpDirect => "This connection was already open before SplitVPN connected. Restart the app to move it into the VPN.",
+            Self::UnknownOwnerDirect => "Windows did not report which app opened this connection, so it stayed on your normal internet.",
+            Self::DnsRedirectedToTunnel => "Website address lookup (DNS) was sent through the VPN.",
+            Self::ExplicitlyOffDirect => "Used your normal internet because SplitVPN is disconnected.",
         }
     }
 }

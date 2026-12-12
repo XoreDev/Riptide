@@ -84,10 +84,10 @@ pub const DARK: Palette = Palette {
     blocked: Color32::from_rgb(0xF0, 0x62, 0x72),        // #F06272 coral red (5.8:1)
     blocked_tint: Color32::from_rgb(0x31, 0x1A, 0x23),   // #311A23 subtle danger tint
     focus_ring: Color32::from_rgb(0xA4, 0x90, 0xFF),
-    globe_ocean: Color32::from_rgb(0x12, 0x15, 0x20),
-    globe_sphere: Color32::from_rgb(0x18, 0x1C, 0x29),
-    globe_land: Color32::from_rgb(0x2C, 0x33, 0x4A),
-    globe_grid: Color32::from_rgb(0x23, 0x29, 0x3B),
+    globe_ocean: Color32::from_rgb(0x10, 0x13, 0x1D),
+    globe_sphere: Color32::from_rgb(0x15, 0x1A, 0x28),
+    globe_land: Color32::from_rgb(0x2B, 0x35, 0x4F),
+    globe_grid: Color32::from_rgb(0x20, 0x27, 0x3B),
 };
 
 pub const LIGHT: Palette = Palette {

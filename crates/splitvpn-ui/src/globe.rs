@@ -1,9 +1,11 @@
-//! Offline 3D orthographic connection globe with bounded zoom (`1.0x..=2.8x`)
-//! and offline country/exit location resolver (0 fps at rest, zero network calls).
+//! Offline 3D orthographic Earth globe powered by dissolved Natural Earth 110m
+//! coastlines (`world_map.rs`), exact hemisphere clipping, filled continent
+//! silhouettes, bounded zoom (`1.0x..=2.8x`), and honest offline exit resolver.
 
 use crate::theme::Palette;
-use eframe::egui::{self, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
-use std::f32::consts::PI;
+use crate::world_map::LAND_POLYGONS;
+use eframe::egui::{self, Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use std::f32::consts::{PI, TAU};
 
 pub const MIN_GLOBE_ZOOM: f32 = 1.0;
 pub const MAX_GLOBE_ZOOM: f32 = 2.8;
@@ -35,11 +37,16 @@ impl ExitLocation {
 
     pub fn to_geo_point(&self) -> Option<GeoPoint> {
         let (lat_deg, lon_deg) = self.coords?;
-        Some(GeoPoint {
-            label: format!("{} [{}]", self.city_label, self.country_code),
-            lat_deg,
-            lon_deg,
-        })
+        let label = if self.country_code == "CF" {
+            "Cloudflare WARP (Nearest)".to_string()
+        } else if self.city_label.is_empty() {
+            self.country_name.clone()
+        } else if self.city_label == self.country_name {
+            self.country_name.clone()
+        } else {
+            format!("{}, {}", self.city_label, self.country_name)
+        };
+        Some(GeoPoint { label, lat_deg, lon_deg })
     }
 }
 
@@ -61,7 +68,7 @@ pub struct GlobeView {
 
 impl Default for GlobeView {
     fn default() -> Self {
-        Self { center_lat_deg: 36.0, center_lon_deg: 28.0, zoom: 1.0, is_hovered: false }
+        Self { center_lat_deg: 34.0, center_lon_deg: 26.0, zoom: 1.0, is_hovered: false }
     }
 }
 
@@ -79,27 +86,37 @@ impl GlobeView {
         self.set_zoom(self.zoom + delta);
     }
 
-    /// Project `(lat_deg, lon_deg)` to normalized `[-1, 1]` sphere coordinates.
-    /// Returns `None` when the point is on the back hemisphere.
-    pub fn project(&self, lat_deg: f32, lon_deg: f32) -> Option<(f32, f32)> {
+    /// Transform `(lat_deg, lon_deg)` to camera-space unit sphere `[x, y, z]`:
+    /// `+x` right, `+y` down (screen convention), `+z` toward viewer (`z >= 0` visible).
+    fn to_camera_xyz(&self, lat_deg: f32, lon_deg: f32) -> [f32; 3] {
         let lat = lat_deg.to_radians();
         let lon = lon_deg.to_radians();
         let lat0 = self.center_lat_deg.to_radians();
         let lon0 = self.center_lon_deg.to_radians();
         let dlon = lon - lon0;
 
-        let cos_c = lat0.sin() * lat.sin() + lat0.cos() * lat.cos() * dlon.cos();
-        if cos_c < 0.0 {
-            return None;
-        }
-        let x = lat.cos() * dlon.sin();
-        let y = -(lat0.cos() * lat.sin() - lat0.sin() * lat.cos() * dlon.cos());
-        Some((x, y))
+        let cos_lat = lat.cos();
+        let sin_lat = lat.sin();
+        let cos_lat0 = lat0.cos();
+        let sin_lat0 = lat0.sin();
+        let cos_dlon = dlon.cos();
+
+        let x = cos_lat * dlon.sin();
+        let y = -(cos_lat0 * sin_lat - sin_lat0 * cos_lat * cos_dlon);
+        let z = sin_lat0 * sin_lat + cos_lat0 * cos_lat * cos_dlon;
+        [x, y, z]
     }
 
-    /// Paint the interactive offline globe into `ui`. Supports pointer drag to
-    /// rotate, bounded scroll-wheel zoom (`1.0x..=2.8x`), and `+`/`-`/`Reset`
-    /// controls so the globe never disappears. Returns the clicked route arc index.
+    /// Project `(lat_deg, lon_deg)` to normalized `[-1, 1]` sphere coordinates.
+    /// Returns `None` when the point is on the back hemisphere.
+    pub fn project(&self, lat_deg: f32, lon_deg: f32) -> Option<(f32, f32)> {
+        let [x, y, z] = self.to_camera_xyz(lat_deg, lon_deg);
+        if z < 0.0 { None } else { Some((x, y)) }
+    }
+
+    /// Paint the interactive offline Earth globe into `ui`. Supports pointer drag
+    /// to rotate, bounded scroll-wheel zoom (`1.0x..=2.8x`) without leaking scroll
+    /// to the parent page, and `+`/`-`/`Reset` buttons.
     pub fn show(&mut self, ui: &mut egui::Ui, pal: Palette, routes: &[RouteArc], height: f32) -> Option<usize> {
         let width = ui.available_width().max(240.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
@@ -134,44 +151,71 @@ impl GlobeView {
 
         let bottom_caption_h = 30.0;
         let globe_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - bottom_caption_h));
-        let base_radius = (globe_rect.width().min(globe_rect.height()) * 0.46).max(52.0);
+        let base_radius = (globe_rect.width().min(globe_rect.height()) * 0.45).max(52.0);
         let radius = base_radius * self.zoom;
         let center = globe_rect.center();
 
-        // Subtle outer horizon ring + sphere disc.
+        // Subtle atmospheric rim glow + ocean sphere disc.
+        let glow_col = Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 22);
+        painter.circle_stroke(center, radius + 3.0, Stroke::new(6.0, glow_col));
         painter.circle_filled(center, radius, pal.globe_sphere);
-        painter.circle_stroke(center, radius, Stroke::new(1.2, pal.border));
 
-        // Graticule (parallels + meridians).
-        let grid_stroke = Stroke::new(0.8, pal.globe_grid);
+        // Subtle ocean graticule (parallels + meridians) drawn underneath landmasses.
+        let grid_stroke = Stroke::new(0.75, pal.globe_grid);
         for lat in [-60, -30, 0, 30, 60] {
-            self.draw_polyline(
+            self.draw_clipped_curve(
                 &painter,
                 center,
                 radius,
                 &(0..=72).map(|i| (lat as f32, -180.0 + i as f32 * 5.0)).collect::<Vec<_>>(),
+                false,
                 grid_stroke,
             );
         }
         for lon in (-180..180).step_by(30) {
-            self.draw_polyline(
+            self.draw_clipped_curve(
                 &painter,
                 center,
                 radius,
                 &(-80..=80).step_by(5).map(|lat| (lat as f32, lon as f32)).collect::<Vec<_>>(),
+                false,
                 grid_stroke,
             );
         }
 
-        // Offline Natural Earth 110m simplified coastlines (segment-stroked).
-        let land_halo = Stroke::new(2.8 * self.zoom.sqrt(), pal.globe_land);
-        let coast_stroke = Stroke::new(1.25, pal.text_secondary);
-        for poly in CONTINENTS {
-            self.draw_polyline(&painter, center, radius, poly, land_halo);
-            self.draw_polyline(&painter, center, radius, poly, coast_stroke);
+        // Filled real-world Natural Earth 110m landmasses + crisp coastlines.
+        let coast_col = blend_color(pal.globe_land, pal.text_secondary, 0.55);
+        let coast_stroke = Stroke::new(1.05, coast_col);
+        let mut land_mesh = Mesh::default();
+
+        for ring in LAND_POLYGONS {
+            let cam_pts = self.ring_to_camera_subdivided(ring);
+            if cam_pts.iter().all(|v| v[2] < 0.0) {
+                continue;
+            }
+            // 1. Filled land polygons clipped cleanly to the front hemisphere disk.
+            let filled_loops = clip_ring_to_front_disk(&cam_pts);
+            for poly in &filled_loops {
+                append_triangulated_polygon(&mut land_mesh, poly, center, radius, pal.globe_land);
+            }
+        }
+        if !land_mesh.indices.is_empty() {
+            painter.add(Shape::mesh(land_mesh));
         }
 
-        // Route arcs (great-circle geodesic with subtle altitude lift).
+        // 2. Crisp geographic coastline outlines (only true coast segments, never horizon chords).
+        for ring in LAND_POLYGONS {
+            let cam_pts = self.ring_to_camera_subdivided(ring);
+            if cam_pts.iter().all(|v| v[2] < 0.0) {
+                continue;
+            }
+            draw_front_coast_segments(&painter, center, radius, &cam_pts, coast_stroke);
+        }
+
+        // Crisp Earth horizon ring drawn over the limb for a clean circular finish.
+        painter.circle_stroke(center, radius, Stroke::new(1.25, pal.border));
+
+        // Route arcs (great-circle geodesic with subtle altitude lift and soft glow).
         let mut clicked_arc = None;
         for (idx, r) in routes.iter().enumerate() {
             let arc_color = if r.is_blocked {
@@ -181,16 +225,18 @@ impl GlobeView {
             } else {
                 pal.warning
             };
+            let arc_glow = Color32::from_rgba_unmultiplied(arc_color.r(), arc_color.g(), arc_color.b(), 64);
             if let (Some(orig), Some(exit)) = (&r.origin, &r.exit) {
-                let pts = geodesic_samples(orig, exit, 32);
+                let pts = geodesic_samples(orig, exit, 40);
                 let mut prev: Option<Pos2> = None;
                 for (step_i, &(lat, lon)) in pts.iter().enumerate() {
                     if let Some((nx, ny)) = self.project(lat, lon) {
                         let t = step_i as f32 / (pts.len() - 1).max(1) as f32;
-                        let lift = 1.0 + 0.07 * (PI * t).sin();
+                        let lift = 1.0 + 0.065 * (PI * t).sin();
                         let pos = Pos2::new(center.x + nx * radius * lift, center.y + ny * radius * lift);
                         if let Some(p0) = prev {
-                            painter.line_segment([p0, pos], Stroke::new(2.4, arc_color));
+                            painter.line_segment([p0, pos], Stroke::new(5.5, arc_glow));
+                            painter.line_segment([p0, pos], Stroke::new(2.2, arc_color));
                         }
                         prev = Some(pos);
                     } else {
@@ -200,26 +246,33 @@ impl GlobeView {
                 if let Some((nx, ny)) = self.project(orig.lat_deg, orig.lon_deg) {
                     let p = Pos2::new(center.x + nx * radius, center.y + ny * radius);
                     painter.circle_filled(p, 4.0, pal.text_primary);
-                    painter.text(
-                        p + Vec2::new(7.0, -7.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        &orig.label,
+                    painter.circle_stroke(p, 6.5, Stroke::new(1.0, pal.border));
+                    let galley = painter.layout_no_wrap(
+                        orig.label.clone(),
                         egui::FontId::proportional(11.0),
-                        pal.text_secondary,
+                        pal.text_primary,
                     );
+                    let lbl_pos = p + Vec2::new(9.0, -galley.size().y * 0.5 - 2.0);
+                    let lbl_rect = Rect::from_min_size(lbl_pos, galley.size() + Vec2::new(8.0, 4.0));
+                    painter.rect_filled(lbl_rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(pal.surface.r(), pal.surface.g(), pal.surface.b(), 220));
+                    painter.galley(lbl_pos + Vec2::new(4.0, 2.0), galley, pal.text_primary);
                 }
                 if let Some((nx, ny)) = self.project(exit.lat_deg, exit.lon_deg) {
                     let p = Pos2::new(center.x + nx * radius, center.y + ny * radius);
-                    painter.circle_filled(p, 5.5, arc_color);
-                    painter.circle_stroke(p, 9.0, Stroke::new(1.5, arc_color));
-                    // Crisp floating label pill so the city tag never clashes with coastlines.
+                    painter.circle_filled(p, 5.2, arc_color);
+                    painter.circle_stroke(p, 9.2, Stroke::new(1.5, arc_color));
                     let tag_text = match r.rtt_ms {
-                        Some(ms) => format!("{}  ·  {} ms", exit.label, ms),
+                        Some(ms) => format!("{}  |  {} ms", exit.label, ms),
                         None => exit.label.clone(),
                     };
                     let font = egui::FontId::proportional(11.5);
                     let galley = painter.layout_no_wrap(tag_text, font, pal.text_primary);
-                    let tag_pos = p + Vec2::new(13.0, -galley.size().y * 0.5 - 3.0);
+                    let preferred_x = if p.x + 14.0 + galley.size().x + 12.0 > rect.right() - 8.0 {
+                        p.x - galley.size().x - 24.0
+                    } else {
+                        p.x + 13.0
+                    };
+                    let tag_pos = Pos2::new(preferred_x, p.y - galley.size().y * 0.5 - 3.0);
                     let tag_rect = Rect::from_min_size(tag_pos, galley.size() + Vec2::new(12.0, 6.0));
                     painter.rect_filled(tag_rect, CornerRadius::same(6), pal.surface);
                     painter.rect_stroke(tag_rect, CornerRadius::same(6), Stroke::new(1.0, pal.hairline), egui::StrokeKind::Inside);
@@ -231,13 +284,13 @@ impl GlobeView {
             }
         }
 
-        // Subtle bottom-left status caption.
+        // Subtle bottom-left caption.
         let caption = if routes.iter().any(|r| r.exit.is_some()) {
             format!("Drag to rotate  |  Scroll to zoom ({:.1}x)", self.zoom)
         } else if routes.is_empty() {
             format!("Drag to explore  |  Scroll to zoom ({:.1}x)", self.zoom)
         } else {
-            "Exit location: Unknown (not verified from server metadata)".into()
+            "Server country: Unknown (not listed in this profile)".into()
         };
         painter.text(
             Pos2::new(rect.left() + 14.0, rect.bottom() - 10.0),
@@ -247,7 +300,7 @@ impl GlobeView {
             pal.text_secondary,
         );
 
-        // Sleek bespoke floating zoom capsule in bottom-right (`new_child` keeps layout cursor untouched).
+        // Sleek floating zoom capsule in bottom-right (`new_child` keeps layout cursor untouched).
         let cap_rect = Rect::from_min_size(Pos2::new(rect.right() - 118.0, rect.bottom() - 34.0), Vec2::new(106.0, 26.0));
         painter.rect_filled(cap_rect, CornerRadius::same(7), pal.surface);
         painter.rect_stroke(cap_rect, CornerRadius::same(7), Stroke::new(1.0, pal.hairline), egui::StrokeKind::Inside);
@@ -286,20 +339,345 @@ impl GlobeView {
         clicked_arc
     }
 
-    fn draw_polyline(&self, painter: &egui::Painter, center: Pos2, radius: f32, pts: &[(f32, f32)], stroke: Stroke) {
-        let mut prev: Option<Pos2> = None;
-        for &(lat, lon) in pts {
-            if let Some((nx, ny)) = self.project(lat, lon) {
-                let p = Pos2::new(center.x + nx * radius, center.y + ny * radius);
-                if let Some(p0) = prev {
-                    painter.line_segment([p0, p], stroke);
+    fn ring_to_camera_subdivided(&self, ring: &[(f32, f32)]) -> Vec<[f32; 3]> {
+        let mut out = Vec::with_capacity(ring.len());
+        let n = ring.len();
+        if n < 3 {
+            return out;
+        }
+        let max_cos = (6.0_f32).to_radians().cos();
+        let cam: Vec<[f32; 3]> = ring.iter().map(|&(lat, lon)| self.to_camera_xyz(lat, lon)).collect();
+        for i in 0..n {
+            let a = cam[i];
+            let b = cam[(i + 1) % n];
+            out.push(a);
+            let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
+            if dot < max_cos {
+                let steps = ((dot.acos().to_degrees() / 6.0).ceil() as usize).clamp(2, 16);
+                for s in 1..steps {
+                    let t = s as f32 / steps as f32;
+                    let m = normalize3([
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                    ]);
+                    out.push(m);
                 }
-                prev = Some(p);
-            } else {
-                prev = None;
+            }
+        }
+        out
+    }
+
+    fn draw_clipped_curve(
+        &self,
+        painter: &egui::Painter,
+        center: Pos2,
+        radius: f32,
+        pts: &[(f32, f32)],
+        closed: bool,
+        stroke: Stroke,
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        let cam: Vec<[f32; 3]> = pts.iter().map(|&(lat, lon)| self.to_camera_xyz(lat, lon)).collect();
+        let seg_count = if closed { cam.len() } else { cam.len() - 1 };
+        for i in 0..seg_count {
+            let a = cam[i];
+            let b = cam[(i + 1) % cam.len()];
+            if let Some((p0, p1)) = clip_segment_front(a, b) {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + p0[0] * radius, center.y + p0[1] * radius),
+                        Pos2::new(center.x + p1[0] * radius, center.y + p1[1] * radius),
+                    ],
+                    stroke,
+                );
             }
         }
     }
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| -> u8 { ((x as f32) * (1.0 - t) + (y as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Exact intersection of spherical edge `a -> b` with the horizon plane `z = 0`,
+/// normalized onto the unit circle `x^2 + y^2 = 1`.
+fn horizon_intersection(a: [f32; 3], b: [f32; 3]) -> [f32; 2] {
+    let denom = a[2] - b[2];
+    let t = if denom.abs() < 1e-7 { 0.5 } else { (a[2] / denom).clamp(0.0, 1.0) };
+    let x = a[0] + (b[0] - a[0]) * t;
+    let y = a[1] + (b[1] - a[1]) * t;
+    let len = (x * x + y * y).sqrt().max(1e-6);
+    [x / len, y / len]
+}
+
+fn clip_segment_front(a: [f32; 3], b: [f32; 3]) -> Option<([f32; 2], [f32; 2])> {
+    match (a[2] >= 0.0, b[2] >= 0.0) {
+        (true, true) => Some(([a[0], a[1]], [b[0], b[1]])),
+        (false, false) => None,
+        (true, false) => Some(([a[0], a[1]], horizon_intersection(a, b))),
+        (false, true) => Some((horizon_intersection(a, b), [b[0], b[1]])),
+    }
+}
+
+fn draw_front_coast_segments(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    cam_pts: &[[f32; 3]],
+    stroke: Stroke,
+) {
+    let n = cam_pts.len();
+    for i in 0..n {
+        if let Some((p0, p1)) = clip_segment_front(cam_pts[i], cam_pts[(i + 1) % n]) {
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + p0[0] * radius, center.y + p0[1] * radius),
+                    Pos2::new(center.x + p1[0] * radius, center.y + p1[1] * radius),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+/// Clip an outward-CCW 3D ring on the unit sphere against the front hemisphere (`z >= 0`),
+/// returning zero or more simple closed 2D polygons in normalized `[-1, 1]` disk coordinates.
+fn clip_ring_to_front_disk(cam_pts: &[[f32; 3]]) -> Vec<Vec<[f32; 2]>> {
+    let n = cam_pts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let vis_count = cam_pts.iter().filter(|v| v[2] >= 0.0).count();
+    if vis_count == 0 {
+        return Vec::new();
+    }
+    if vis_count == n {
+        return vec![cam_pts.iter().map(|v| [v[0], v[1]]).collect()];
+    }
+
+    // Find a back-hemisphere vertex so we never split a visible chain across index 0.
+    let start = match cam_pts.iter().position(|v| v[2] < 0.0) {
+        Some(idx) => idx,
+        None => return vec![cam_pts.iter().map(|v| [v[0], v[1]]).collect()],
+    };
+
+    // Extract maximal visible chains: each starts on the horizon (entry) and ends on the horizon (exit).
+    let mut chains: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut cur: Option<Vec<[f32; 2]>> = None;
+    for step in 0..n {
+        let a = cam_pts[(start + step) % n];
+        let b = cam_pts[(start + step + 1) % n];
+        let a_in = a[2] >= 0.0;
+        let b_in = b[2] >= 0.0;
+        match (a_in, b_in) {
+            (false, true) => {
+                let h = horizon_intersection(a, b);
+                cur = Some(vec![h, [b[0], b[1]]]);
+            }
+            (true, true) => {
+                if let Some(c) = cur.as_mut() {
+                    c.push([b[0], b[1]]);
+                }
+            }
+            (true, false) => {
+                let h = horizon_intersection(a, b);
+                if let Some(mut c) = cur.take() {
+                    c.push(h);
+                    if c.len() >= 3 {
+                        chains.push(c);
+                    }
+                }
+            }
+            (false, false) => {}
+        }
+    }
+    if chains.is_empty() {
+        return Vec::new();
+    }
+
+    // Visually CCW in screen coords (+x right, +y down) means DECREASING atan2(y, x).
+    // Sort all horizon endpoints (exits & entries) by decreasing angle and stitch each exit
+    // to the next entry along the horizon circle in visually-CCW order.
+    #[derive(Clone, Copy)]
+    struct Event {
+        angle: f32,
+        chain_idx: usize,
+        is_entry: bool,
+    }
+    let mut events = Vec::with_capacity(chains.len() * 2);
+    for (idx, c) in chains.iter().enumerate() {
+        let entry = c[0];
+        let exit = *c.last().unwrap();
+        events.push(Event { angle: entry[1].atan2(entry[0]), chain_idx: idx, is_entry: true });
+        events.push(Event { angle: exit[1].atan2(exit[0]), chain_idx: idx, is_entry: false });
+    }
+    events.sort_by(|a, b| b.angle.total_cmp(&a.angle));
+
+    // For each exit event, find the immediately following entry event in the sorted CCW ring.
+    let mut next_chain: Vec<Option<usize>> = vec![None; chains.len()];
+    let m = events.len();
+    for i in 0..m {
+        if !events[i].is_entry {
+            for off in 1..=m {
+                let ev = events[(i + off) % m];
+                if ev.is_entry {
+                    next_chain[events[i].chain_idx] = Some(ev.chain_idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; chains.len()];
+    let mut polygons = Vec::new();
+    for start_c in 0..chains.len() {
+        if visited[start_c] {
+            continue;
+        }
+        let mut poly: Vec<[f32; 2]> = Vec::new();
+        let mut cur_c = start_c;
+        let mut guard = 0;
+        while !visited[cur_c] && guard <= chains.len() {
+            visited[cur_c] = true;
+            guard += 1;
+            let chain = &chains[cur_c];
+            poly.extend_from_slice(chain);
+            let exit_pt = *chain.last().unwrap();
+            let Some(nxt) = next_chain[cur_c] else { break };
+            let entry_pt = chains[nxt][0];
+            // Walk visually CCW (decreasing angle) along the unit circle from exit_pt to entry_pt.
+            let a0 = exit_pt[1].atan2(exit_pt[0]);
+            let a1 = entry_pt[1].atan2(entry_pt[0]);
+            let mut delta = a0 - a1;
+            while delta < 0.0 {
+                delta += TAU;
+            }
+            if delta > 0.05 && delta < TAU - 0.02 {
+                let arc_steps = ((delta / (6.0_f32).to_radians()).ceil() as usize).clamp(2, 60);
+                for s in 1..arc_steps {
+                    let ang = a0 - delta * (s as f32 / arc_steps as f32);
+                    poly.push([ang.cos(), ang.sin()]);
+                }
+            }
+            cur_c = nxt;
+            if cur_c == start_c {
+                break;
+            }
+        }
+        if poly.len() >= 3 {
+            polygons.push(poly);
+        }
+    }
+    polygons
+}
+
+/// Clean 2D ear-clipping triangulation for simple (possibly concave) continent rings.
+fn append_triangulated_polygon(
+    mesh: &mut Mesh,
+    raw_poly: &[[f32; 2]],
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+) {
+    // Deduplicate consecutive coincident points.
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(raw_poly.len());
+    for &p in raw_poly {
+        if pts.last().is_none_or(|q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-4) {
+            pts.push(p);
+        }
+    }
+    while pts.len() >= 2 && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1]) <= 1e-4 {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return;
+    }
+
+    // Ensure positive 2D signed area in local coordinates so ear test sign is uniform.
+    let area2: f32 = (0..pts.len())
+        .map(|i| {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    if area2.abs() < 1e-6 {
+        return;
+    }
+    if area2 < 0.0 {
+        pts.reverse();
+    }
+
+    let base_idx = mesh.vertices.len() as u32;
+    for p in &pts {
+        mesh.colored_vertex(
+            Pos2::new(center.x + p[0] * radius, center.y + p[1] * radius),
+            color,
+        );
+    }
+
+    let mut idx_list: Vec<usize> = (0..pts.len()).collect();
+    let mut guard = pts.len().saturating_mul(pts.len()).min(80_000);
+    let mut i = 0usize;
+    while idx_list.len() > 3 && guard > 0 {
+        guard -= 1;
+        let len = idx_list.len();
+        let prev = idx_list[(i + len - 1) % len];
+        let curr = idx_list[i % len];
+        let next = idx_list[(i + 1) % len];
+        let a = pts[prev];
+        let b = pts[curr];
+        let c = pts[next];
+
+        if cross2(a, b, c) > 1e-7 {
+            let mut has_inside = false;
+            for &other in &idx_list {
+                if other == prev || other == curr || other == next {
+                    continue;
+                }
+                if point_in_triangle(pts[other], a, b, c) {
+                    has_inside = true;
+                    break;
+                }
+            }
+            if !has_inside {
+                mesh.add_triangle(base_idx + prev as u32, base_idx + curr as u32, base_idx + next as u32);
+                idx_list.remove(i % len);
+                i = i.saturating_sub(1);
+                continue;
+            }
+        }
+        i = (i + 1) % len;
+    }
+    if idx_list.len() == 3 {
+        mesh.add_triangle(
+            base_idx + idx_list[0] as u32,
+            base_idx + idx_list[1] as u32,
+            base_idx + idx_list[2] as u32,
+        );
+    }
+}
+
+#[inline]
+fn cross2(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+#[inline]
+fn point_in_triangle(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let c1 = cross2(a, b, p);
+    let c2 = cross2(b, c, p);
+    let c3 = cross2(c, a, p);
+    c1 >= -1e-7 && c2 >= -1e-7 && c3 >= -1e-7
 }
 
 /// Great-circle spherical linear interpolation between `a` and `b`.
@@ -357,7 +735,7 @@ pub fn resolve_exit_location(
                 country_name: "Netherlands".into(),
                 city_label: "Amsterdam".into(),
                 coords: Some((52.37, 4.90)),
-                source_note: "Matched from server prefix".into(),
+                source_note: "Matched from server address".into(),
             };
         }
         if ep.starts_with("103.107.196.") {
@@ -366,25 +744,25 @@ pub fn resolve_exit_location(
                 country_name: "Singapore".into(),
                 city_label: "Singapore".into(),
                 coords: Some((1.35, 103.82)),
-                source_note: "Matched from server prefix".into(),
+                source_note: "Matched from server address".into(),
             };
         }
         if ep.starts_with("188.114.") || ep.starts_with("162.159.") {
             return ExitLocation {
                 country_code: "CF".into(),
                 country_name: "Cloudflare WARP".into(),
-                city_label: "Nearest Edge (Anycast)".into(),
+                city_label: "Nearest Server".into(),
                 coords: Some((50.11, 8.68)),
-                source_note: "Cloudflare Anycast edge (nearest datacenter)".into(),
+                source_note: "Cloudflare nearest server".into(),
             };
         }
         if ep.starts_with("127.") {
             return ExitLocation {
                 country_code: "LO".into(),
-                country_name: "Local Lab".into(),
-                city_label: "Loopback Peer".into(),
+                country_name: "Local Test".into(),
+                city_label: "Loopback".into(),
                 coords: Some((50.11, 8.68)),
-                source_note: "Local loopback test peer".into(),
+                source_note: "Local loopback test server".into(),
             };
         }
     }
@@ -404,7 +782,7 @@ pub fn resolve_exit_location(
         } else if has(&["de", "germany", "fra", "frankfurt", "ber"]) {
             Some(("DE", "Germany", "Frankfurt", (50.11, 8.68)))
         } else if has(&["us", "usa", "ny", "nyc", "lax", "mia", "ash"]) {
-            Some(("US", "United States", "US Server", (40.71, -74.01)))
+            Some(("US", "United States", "United States", (40.71, -74.01)))
         } else if has(&["uk", "gb", "lon", "london"]) {
             Some(("GB", "United Kingdom", "London", (51.51, -0.13)))
         } else if has(&["jp", "japan", "tok", "tokyo", "nrt"]) {
@@ -428,7 +806,7 @@ pub fn resolve_exit_location(
                 country_name: country.into(),
                 city_label: city.into(),
                 coords: Some(coords),
-                source_note: "Inferred from profile name".into(),
+                source_note: "Detected from profile filename".into(),
             };
         }
     }
@@ -437,9 +815,9 @@ pub fn resolve_exit_location(
         return ExitLocation {
             country_code: "CF".into(),
             country_name: "Cloudflare WARP".into(),
-            city_label: "Nearest Edge".into(),
+            city_label: "Nearest Server".into(),
             coords: Some((50.11, 8.68)),
-            source_note: "Cloudflare WARP Anycast".into(),
+            source_note: "Cloudflare nearest server".into(),
         };
     }
 
@@ -448,7 +826,7 @@ pub fn resolve_exit_location(
         country_name: "Unknown country".into(),
         city_label: endpoint.unwrap_or("Not connected").into(),
         coords: None,
-        source_note: "Server location not verified from metadata".into(),
+        source_note: "Country not listed in this profile".into(),
     }
 }
 
@@ -456,49 +834,6 @@ pub fn resolve_exit_location(
 pub fn coarse_exit_for_endpoint(endpoint: &str) -> Option<GeoPoint> {
     resolve_exit_location(Some(endpoint), true, None).to_geo_point()
 }
-
-/// Compact Natural Earth 110m simplified continent outlines `(lat_deg, lon_deg)`.
-const CONTINENTS: &[&[(f32, f32)]] = &[
-    // North America
-    &[
-        (70.0, -162.0), (60.0, -140.0), (49.0, -125.0), (32.0, -117.0), (18.0, -104.0),
-        (10.0, -84.0), (22.0, -88.0), (30.0, -82.0), (45.0, -64.0), (60.0, -65.0),
-        (70.0, -95.0), (70.0, -162.0),
-    ],
-    // South America
-    &[
-        (10.0, -75.0), (4.0, -52.0), (-6.0, -35.0), (-23.0, -42.0), (-54.0, -68.0),
-        (-40.0, -74.0), (-5.0, -81.0), (10.0, -75.0),
-    ],
-    // Europe
-    &[
-        (36.0, -9.0), (43.0, -9.0), (49.0, -5.0), (54.0, 8.0), (60.0, 5.0),
-        (70.0, 26.0), (66.0, 42.0), (52.0, 40.0), (44.0, 38.0), (41.0, 28.0),
-        (38.0, 22.0), (44.0, 12.0), (43.0, 3.0), (36.0, -5.0), (36.0, -9.0),
-    ],
-    // Africa
-    &[
-        (35.0, -6.0), (37.0, 10.0), (31.0, 32.0), (12.0, 44.0), (11.0, 51.0),
-        (-10.0, 40.0), (-34.0, 25.0), (-34.0, 18.0), (-15.0, 12.0), (5.0, 9.0),
-        (5.0, -8.0), (15.0, -17.0), (35.0, -6.0),
-    ],
-    // Asia
-    &[
-        (41.0, 28.0), (52.0, 40.0), (68.0, 68.0), (72.0, 105.0), (66.0, 170.0),
-        (52.0, 140.0), (38.0, 128.0), (22.0, 114.0), (10.0, 106.0), (1.0, 103.0),
-        (16.0, 96.0), (22.0, 88.0), (8.0, 77.0), (24.0, 67.0), (26.0, 56.0),
-        (13.0, 45.0), (31.0, 35.0), (41.0, 28.0),
-    ],
-    // Australia
-    &[
-        (-12.0, 130.0), (-12.0, 142.0), (-26.0, 153.0), (-38.0, 148.0),
-        (-35.0, 136.0), (-34.0, 115.0), (-22.0, 114.0), (-12.0, 130.0),
-    ],
-    // Greenland
-    &[
-        (60.0, -45.0), (68.0, -24.0), (82.0, -25.0), (80.0, -60.0), (65.0, -53.0), (60.0, -45.0),
-    ],
-];
 
 #[cfg(test)]
 mod tests {
@@ -547,5 +882,21 @@ mod tests {
         let unk = resolve_exit_location(Some("203.0.113.9:51820"), true, Some("custom.conf"));
         assert_eq!(unk.country_code, "??");
         assert!(unk.coords.is_none());
+    }
+
+    #[test]
+    fn natural_earth_globe_clips_and_triangulates_all_viewpoints() {
+        for (lat, lon) in [(34.0, 26.0), (20.0, -90.0), (15.0, 120.0), (-25.0, 135.0)] {
+            let g = GlobeView { center_lat_deg: lat, center_lon_deg: lon, zoom: 1.0, is_hovered: false };
+            let mut mesh = Mesh::default();
+            for ring in LAND_POLYGONS {
+                let cam = g.ring_to_camera_subdivided(ring);
+                for poly in clip_ring_to_front_disk(&cam) {
+                    append_triangulated_polygon(&mut mesh, &poly, Pos2::new(200.0, 200.0), 150.0, Color32::GRAY);
+                }
+            }
+            assert!(mesh.indices.len() >= 120, "expected real landmass triangles at ({lat}, {lon})");
+            assert_eq!(mesh.indices.len() % 3, 0);
+        }
     }
 }

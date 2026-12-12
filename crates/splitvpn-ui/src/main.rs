@@ -6,11 +6,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps;
 mod globe;
 mod gui;
 mod icons;
 mod theme;
 mod widgets;
+mod world_map;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

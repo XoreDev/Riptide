@@ -158,7 +158,7 @@ pub struct CallerIdentity {
     pub session_id: u32,
     pub user_sid: String,
     /// True ONLY when token is a member of `BUILTIN\Administrators` (`S-1-5-32-544`)
-    /// or `NT AUTHORITY\SYSTEM` (`S-1-5-18`) — NOT mere `TokenIsElevated` (H-3).
+    /// or `NT AUTHORITY\SYSTEM` (`S-1-5-18`), NOT mere `TokenIsElevated` (H-3).
     pub is_admin: bool,
 }
 

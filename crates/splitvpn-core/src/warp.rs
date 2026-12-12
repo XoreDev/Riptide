@@ -279,6 +279,25 @@ pub fn dns_query(src: Ipv4Addr, dst: Ipv4Addr, name: &str) -> Vec<u8> {
     p
 }
 
+/// One-shot user-triggered public IP check over the caller's normal direct route
+/// (contacts `https://api.ipify.org` once with a 5-second timeout, never runs automatically).
+pub fn fetch_direct_public_ip() -> Result<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let body = agent
+        .get("https://api.ipify.org")
+        .call()
+        .context("could not reach api.ipify.org")?
+        .into_string()
+        .context("invalid response from api.ipify.org")?;
+    let ip = body.trim().to_string();
+    if ip.is_empty() || ip.len() > 64 {
+        bail!("unexpected public IP response");
+    }
+    Ok(ip)
+}
+
 /// Current UTC time as RFC 3339 (what the API's `tos` field expects).
 fn rfc3339_now() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;

@@ -1,22 +1,22 @@
 //! Bespoke Proton-VPN-inspired native Windows desktop interface for SplitVPN.
 //!
 //! Architecture:
-//! - Slim 56px vector icon navigation rail (Home, Diagnostics, Settings, Theme).
-//! - Clean 280px apps sidebar: Protected apps with dedicated non-overlapping `x`
-//!   remove button (live rule hot-swap with zero tunnel reconnect) + 1-second
-//!   auto-updating Running apps list (hover-paused, 5s anti-flicker grace).
+//! - Slim 56px vector icon navigation rail (Home, Tools & Status, Settings, Theme).
+//! - Clean 280px apps sidebar: grouped Protected Apps and 1-second auto-updating
+//!   Running Apps with clean human names (no `.exe`, duplicate runtimes and
+//!   app helper binaries collapsed into one entry) and live hot-swap updates.
 //! - Zero-scroll Home stage: Country + Status hero card with bespoke Quick
-//!   Connect / Disconnect CTA, full-height scroll-isolated zoomable globe, and
-//!   a sleek bottom dock with animated toggle switches (persisted Auto-Connect,
-//!   Personal WARP / Custom .conf segmented control, optional System DNS).
+//!   Connect / Disconnect CTA, full-height scroll-isolated Natural Earth 3D
+//!   globe, and sleek bottom dock with persisted Auto-Connect, Free WARP /
+//!   Custom .conf selector, and optional DNS protection toggle.
 
+use crate::apps::{self, AppGroup, AppMetaCache};
 use crate::globe::{self, ExitLocation, GeoPoint, GlobeView, RouteArc};
 use crate::icons::IconCache;
 use crate::theme::{self, Palette, ThemeMode};
 use crate::widgets::{self, NavIcon};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
 use splitvpn_core::ipc::{IpcClient, IpcRequest, IpcResponse, MAX_CONFIG_TEXT_BYTES, PIPE_NAME};
-use splitvpn_core::lineage::DEFAULT_EXCLUDED_HELPERS;
 use splitvpn_core::multi_exit::ExitSummary;
 use splitvpn_core::receipts::{DecisionReason, DecisionReceipt, Disposition, RulePreview};
 use splitvpn_core::rehearsal::{
@@ -29,6 +29,7 @@ use splitvpn_core::state::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,51 +49,53 @@ pub enum DemoScenario {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavSection {
     Home,
-    Diagnostics,
+    Tools,
     Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DiagTab {
-    Rehearse,
-    Stutter,
-    Receipts,
-    RouteCheck,
+enum ToolsTab {
+    Preview,
+    CallQuality,
+    TrafficLog,
+    TestConnection,
 }
 
 #[derive(Clone, Debug)]
-struct RouteCheckResult {
-    timestamp_label: String,
-    selected_egress: String,
-    unselected_egress: String,
-    dns_scope: String,
+struct ConnectionTestResult {
     verdict: String,
-    is_offline_fixture: bool,
+    is_ok: bool,
+    normal_ip: String,
+    vpn_status: String,
+    dns_status: String,
+    is_demo_sample: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunningApp {
-    pub key: String,
+pub struct RunningAppEntry {
+    pub group_key: String,
     pub name: String,
-    pub path: PathBuf,
+    pub primary_path: PathBuf,
+    pub paths: Vec<PathBuf>,
+    pub rule_keys: Vec<String>,
     pub alive: bool,
     pub missing_since: Option<Instant>,
 }
 
-/// Anti-flicker, hover-safe running-apps list.
+/// Anti-flicker, hover-safe grouped running-apps list.
 #[derive(Default)]
 pub struct StableRunningList {
-    items: Vec<RunningApp>,
-    pending: Option<Vec<(String, String, PathBuf)>>,
+    items: Vec<RunningAppEntry>,
+    pending: Option<Vec<AppGroup>>,
     initialized: bool,
 }
 
 impl StableRunningList {
-    pub fn items(&self) -> &[RunningApp] {
+    pub fn items(&self) -> &[RunningAppEntry] {
         &self.items
     }
 
-    pub fn update(&mut self, snapshot: Vec<(String, String, PathBuf)>, frozen: bool, now: Instant) {
+    pub fn update(&mut self, snapshot: Vec<AppGroup>, frozen: bool, now: Instant) {
         if frozen && self.initialized {
             self.pending = Some(snapshot);
             return;
@@ -106,15 +109,21 @@ impl StableRunningList {
         }
     }
 
-    fn apply_snapshot(&mut self, mut snapshot: Vec<(String, String, PathBuf)>, now: Instant) {
+    fn apply_snapshot(&mut self, mut snapshot: Vec<AppGroup>, now: Instant) {
         if !self.initialized {
-            snapshot.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+            snapshot.sort_by(|a, b| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            });
             self.items = snapshot
                 .into_iter()
-                .map(|(key, name, path)| RunningApp {
-                    key,
-                    name,
-                    path,
+                .map(|g| RunningAppEntry {
+                    group_key: g.group_key,
+                    name: g.display_name,
+                    primary_path: g.primary_path,
+                    paths: g.paths,
+                    rule_keys: g.rule_keys,
                     alive: true,
                     missing_since: None,
                 })
@@ -123,15 +132,19 @@ impl StableRunningList {
             return;
         }
 
-        let live_map: HashMap<String, (String, PathBuf)> =
-            snapshot.into_iter().map(|(k, n, p)| (k, (n, p))).collect();
+        let live_map: HashMap<String, AppGroup> = snapshot
+            .into_iter()
+            .map(|g| (g.group_key.clone(), g))
+            .collect();
         let mut present_keys = HashSet::with_capacity(self.items.len());
 
         for item in &mut self.items {
-            present_keys.insert(item.key.clone());
-            if let Some((name, path)) = live_map.get(&item.key) {
-                item.name = name.clone();
-                item.path = path.clone();
+            present_keys.insert(item.group_key.clone());
+            if let Some(g) = live_map.get(&item.group_key) {
+                item.name = g.display_name.clone();
+                item.primary_path = g.primary_path.clone();
+                item.paths = g.paths.clone();
+                item.rule_keys = g.rule_keys.clone();
                 item.alive = true;
                 item.missing_since = None;
             } else {
@@ -147,17 +160,23 @@ impl StableRunningList {
                     .is_none_or(|t| now.saturating_duration_since(t) < EXIT_GRACE_DURATION)
         });
 
-        let mut newcomers: Vec<(String, String, PathBuf)> = live_map
+        let mut newcomers: Vec<AppGroup> = live_map
             .into_iter()
             .filter(|(k, _)| !present_keys.contains(k))
-            .map(|(k, (n, p))| (k, n, p))
+            .map(|(_, g)| g)
             .collect();
-        newcomers.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
-        for (key, name, path) in newcomers {
-            self.items.push(RunningApp {
-                key,
-                name,
-                path,
+        newcomers.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+        });
+        for g in newcomers {
+            self.items.push(RunningAppEntry {
+                group_key: g.group_key,
+                name: g.display_name,
+                primary_path: g.primary_path,
+                paths: g.paths,
+                rule_keys: g.rule_keys,
                 alive: true,
                 missing_since: None,
             });
@@ -165,47 +184,11 @@ impl StableRunningList {
     }
 }
 
-fn is_background_noise(key: &str, exe_name: &str) -> bool {
-    if key.starts_with(r"c:\windows\") {
-        return true;
-    }
-    let lower = exe_name.to_ascii_lowercase();
-    if lower.contains("crashpad") {
-        return true;
-    }
-    const NOISE_PREFIXES: &[&str] = &[
-        "splitvpn-",
-        "gameinput",
-        "defender",
-        "securityhealth",
-        "msmpeng",
-        "runtimebroker",
-        "searchhost",
-        "shellexperience",
-        "startmenuexperience",
-        "textinputhost",
-        "widgetservice",
-        "backgroundtaskhost",
-        "applicationframehost",
-        "svchost",
-        "conhost",
-        "dllhost",
-        "fontdrvhost",
-        "sihost",
-        "taskhostw",
-        "ctfmon",
-        "audiodg",
-        "smartscreen",
-        "werfault",
-    ];
-    NOISE_PREFIXES.iter().any(|p| lower.starts_with(p))
-}
-
 pub struct App {
     demo: Option<DemoScenario>,
     theme_mode: ThemeMode,
     nav: NavSection,
-    diag_tab: DiagTab,
+    tools_tab: ToolsTab,
     state: Option<ServiceState>,
     receipts: Vec<DecisionReceipt>,
     service_error: Option<String>,
@@ -216,13 +199,14 @@ pub struct App {
     last_running_scan: Option<Instant>,
     running_list_hovered: bool,
     filter: String,
-    selected_app_idx: Option<usize>,
     rule_preview: Option<RulePreview>,
     rehearsal_change: Option<ProposedRuleChange>,
     rehearsal_report: Option<RehearsalReport>,
     globe: GlobeView,
     icons: IconCache,
-    route_check: Option<RouteCheckResult>,
+    app_meta: AppMetaCache,
+    conn_test: Option<ConnectionTestResult>,
+    conn_test_rx: Option<mpsc::Receiver<Result<String, String>>>,
     origin_city: GeoPoint,
 }
 
@@ -232,7 +216,7 @@ impl App {
             demo,
             theme_mode,
             nav: NavSection::Home,
-            diag_tab: DiagTab::Rehearse,
+            tools_tab: ToolsTab::Preview,
             state: None,
             receipts: Vec::new(),
             service_error: None,
@@ -243,13 +227,14 @@ impl App {
             last_running_scan: None,
             running_list_hovered: false,
             filter: String::new(),
-            selected_app_idx: Some(0),
             rule_preview: None,
             rehearsal_change: None,
             rehearsal_report: None,
             globe: GlobeView::default(),
             icons: IconCache::default(),
-            route_check: None,
+            app_meta: AppMetaCache::default(),
+            conn_test: None,
+            conn_test_rx: None,
             origin_city: GeoPoint { label: "Your PC".into(), lat_deg: 25.2, lon_deg: 55.3 },
         };
         if let Some(sc) = demo {
@@ -280,7 +265,7 @@ impl App {
                 HandshakeState::Handshaking,
                 DataPathState::Blackholed { tx_without_rx_secs: 7 },
                 Some("162.159.192.1:2408".into()),
-                Some("Peer stopped answering data packets. Selected apps stay blocked until reconnect succeeds.".into()),
+                Some("VPN server stopped responding. Your protected apps stay paused until reconnect finishes.".into()),
             ),
             DemoScenario::UnknownState => (
                 EnforcementState::Capturing { active_apps: vec!["Discord.exe".into()] },
@@ -316,7 +301,7 @@ impl App {
             active_trial: if scenario == DemoScenario::Rehearse {
                 Some(ActiveTrialInfo {
                     remaining_secs: 54,
-                    summary: "Add opera.exe to protected apps".into(),
+                    summary: "Add Opera GX to protected apps".into(),
                 })
             } else {
                 None
@@ -407,21 +392,20 @@ impl App {
                     ));
                     self.rehearsal_change = Some(change);
                 }
-                self.nav = NavSection::Diagnostics;
-                self.diag_tab = DiagTab::Rehearse;
+                self.nav = NavSection::Tools;
+                self.tools_tab = ToolsTab::Preview;
             }
             DemoScenario::Stutter => {
-                self.nav = NavSection::Diagnostics;
-                self.diag_tab = DiagTab::Stutter;
+                self.nav = NavSection::Tools;
+                self.tools_tab = ToolsTab::CallQuality;
             }
             _ => {}
         }
-        self.globe.focus_on(&GeoPoint { label: "Focus".into(), lat_deg: 36.0, lon_deg: 32.0 });
+        self.globe.focus_on(&GeoPoint { label: "Focus".into(), lat_deg: 34.0, lon_deg: 26.0 });
     }
 
     fn send(&mut self, req: IpcRequest) {
         if self.demo.is_some() {
-            // Allow interactive local preview of toggles and removals even in demo mode.
             if let Some(st) = self.state.as_mut() {
                 match req {
                     IpcRequest::SetApps { apps } => st.apps = apps,
@@ -451,15 +435,15 @@ impl App {
                 self.rehearsal_report = Some(report);
             }
             Ok(IpcResponse::SupportBundle { redacted_json }) => {
-                let out = std::env::temp_dir().join("splitvpn-support-redacted.json");
+                let out = std::env::temp_dir().join("splitvpn-support-log.json");
                 match std::fs::write(&out, redacted_json) {
                     Ok(()) => {
                         self.support_notice = Some(format!(
-                            "Saved redacted support bundle to {}",
+                            "Saved private support log (no keys or IPs) to {}",
                             out.display()
                         ));
                     }
-                    Err(e) => self.service_error = Some(format!("Could not write support bundle: {e}")),
+                    Err(e) => self.service_error = Some(format!("Could not save support log: {e}")),
                 }
             }
             Ok(IpcResponse::Error { message, .. }) => {
@@ -469,7 +453,7 @@ impl App {
             Err(e) => {
                 self.state = None;
                 self.service_error = Some(format!(
-                    "SplitVPN service is not running ({e}). Start splitvpn-svc as administrator or install the service."
+                    "SplitVPN background service is not running ({e}). Start splitvpn-svc as administrator."
                 ));
             }
         }
@@ -481,7 +465,7 @@ impl App {
             return;
         }
         self.send(IpcRequest::GetState);
-        if self.state.is_some() && self.nav == NavSection::Diagnostics && self.diag_tab == DiagTab::Receipts {
+        if self.state.is_some() && self.nav == NavSection::Tools && self.tools_tab == ToolsTab::TrafficLog {
             self.send(IpcRequest::GetReceipts);
         }
     }
@@ -490,20 +474,21 @@ impl App {
         use sysinfo::{ProcessesToUpdate, System};
         let mut sys = System::new();
         sys.refresh_processes(ProcessesToUpdate::All, true);
+        let mut raw_paths: Vec<PathBuf> = Vec::new();
         let mut seen = HashSet::new();
-        let mut snap: Vec<(String, String, PathBuf)> = Vec::new();
         for p in sys.processes().values() {
             let Some(exe) = p.exe() else { continue };
             let path = exe.to_path_buf();
             let name = p.name().to_string_lossy().into_owned();
             let key = rules::normalize(&path);
-            if is_background_noise(&key, &name) || !seen.insert(key.clone()) {
+            if apps::is_background_noise(&key, &name) || !seen.insert(key) {
                 continue;
             }
-            snap.push((key, name, path));
+            raw_paths.push(path);
         }
+        let groups = self.app_meta.group_paths(&raw_paths);
         let now = Instant::now();
-        self.running.update(snap, self.running_list_hovered, now);
+        self.running.update(groups, self.running_list_hovered, now);
         self.last_running_scan = Some(now);
     }
 
@@ -551,8 +536,8 @@ impl App {
 
     fn start_rehearsal(&mut self, change: ProposedRuleChange) {
         self.rehearsal_change = Some(change.clone());
-        self.nav = NavSection::Diagnostics;
-        self.diag_tab = DiagTab::Rehearse;
+        self.nav = NavSection::Tools;
+        self.tools_tab = ToolsTab::Preview;
         if self.demo.is_some() {
             if let Some(st) = &self.state {
                 let samples = rehearsal::build_local_samples(&st.apps, &change, &self.receipts);
@@ -568,14 +553,93 @@ impl App {
         }
     }
 
-    fn load_offline_route_fixture(&mut self) {
-        self.route_check = Some(RouteCheckResult {
-            timestamp_label: "Offline fixture (no external network requests sent)".into(),
-            selected_egress: "104.28.218.187 (Tunnel peer)".into(),
-            unselected_egress: "198.51.100.14 (Direct ISP)".into(),
-            dns_scope: "System DNS redirected through tunnel (optional)".into(),
-            verdict: "Split verified in fixture: selected and unselected egress differ.".into(),
-            is_offline_fixture: true,
+    fn start_live_ip_check(&mut self) {
+        if self.conn_test_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.conn_test_rx = Some(rx);
+        let _ = std::thread::Builder::new().name("ip-check".into()).spawn(move || {
+            let res = splitvpn_core::warp::fetch_direct_public_ip().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_live_ip_check(&mut self) {
+        let Some(rx) = &self.conn_test_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(normal_ip)) => {
+                self.conn_test_rx = None;
+                let (vpn_status, dns_status, is_ok, verdict) = if let Some(st) = &self.state {
+                    let loc = self.active_location(st);
+                    let connected = st.tray_visual() == TrayVisualState::Protected;
+                    let vpn_txt = if connected {
+                        match &st.endpoint {
+                            Some(ep) => format!("Connected to {} ({ep})", loc.display_title()),
+                            None => format!("Connected to {}", loc.display_title()),
+                        }
+                    } else {
+                        "Disconnected (turn on Quick Connect to protect your selected apps)".into()
+                    };
+                    let dns_txt = if st.tunnel_dns {
+                        "Website lookups (DNS) are protected through the VPN".into()
+                    } else {
+                        "Website lookups (DNS) use your normal internet (optional toggle in Settings)".into()
+                    };
+                    let v = if connected {
+                        format!(
+                            "Working: normal apps use {}, while your {} protected app(s) route through {}.",
+                            normal_ip,
+                            self.app_meta.group_paths(&st.apps).len(),
+                            loc.display_title()
+                        )
+                    } else {
+                        format!("Normal internet IP detected ({normal_ip}). Connect SplitVPN to protect selected apps.")
+                    };
+                    (vpn_txt, dns_txt, connected, v)
+                } else {
+                    (
+                        "Service offline".into(),
+                        "Unknown".into(),
+                        false,
+                        format!("Normal internet IP is {normal_ip}, but the SplitVPN service is not running."),
+                    )
+                };
+                self.conn_test = Some(ConnectionTestResult {
+                    verdict,
+                    is_ok,
+                    normal_ip,
+                    vpn_status,
+                    dns_status,
+                    is_demo_sample: false,
+                });
+            }
+            Ok(Err(err)) => {
+                self.conn_test_rx = None;
+                self.conn_test = Some(ConnectionTestResult {
+                    verdict: format!("Could not check your IP right now: {err}"),
+                    is_ok: false,
+                    normal_ip: "Unavailable".into(),
+                    vpn_status: "Check internet connection and try again".into(),
+                    dns_status: "Unchecked".into(),
+                    is_demo_sample: false,
+                });
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.conn_test_rx = None;
+            }
+        }
+    }
+
+    fn load_demo_connection_sample(&mut self) {
+        self.conn_test = Some(ConnectionTestResult {
+            verdict: "Sample preview: normal apps use your home IP while protected apps route through the VPN.".into(),
+            is_ok: true,
+            normal_ip: "198.51.100.14 (Normal internet)".into(),
+            vpn_status: "Connected to Netherlands (Amsterdam) (104.28.218.187)".into(),
+            dns_status: "Website lookups (DNS) are protected through the VPN".into(),
+            is_demo_sample: true,
         });
     }
 
@@ -586,16 +650,16 @@ impl App {
                     match splitvpn_core::config::WgConfig::parse(&text) {
                         Ok(_) => self.send(IpcRequest::SetConfig {
                             use_own_config: true,
-                            config_name: Some(file_name(&p)),
+                            config_name: Some(raw_file_name(&p)),
                             config_text: Some(text),
                             tunnel_dns: st.tunnel_dns,
                             warp_tos_accepted: true,
                         }),
-                        Err(e) => self.service_error = Some(format!("Invalid .conf: {e:#}")),
+                        Err(e) => self.service_error = Some(format!("Invalid .conf file: {e:#}")),
                     }
                 }
-                Ok(_) => self.service_error = Some("WireGuard .conf exceeds 16 KiB limit.".into()),
-                Err(e) => self.service_error = Some(format!("Could not read .conf: {e}")),
+                Ok(_) => self.service_error = Some("WireGuard .conf file is too large (max 16 KB).".into()),
+                Err(e) => self.service_error = Some(format!("Could not read .conf file: {e}")),
             }
         }
     }
@@ -622,14 +686,14 @@ fn status_color(v: TrayVisualState, pal: Palette) -> egui::Color32 {
     }
 }
 
-fn draw_app_icon(ui: &mut egui::Ui, icons: &mut IconCache, path: &Path, pal: Palette) {
+fn draw_app_icon(ui: &mut egui::Ui, icons: &mut IconCache, path: &Path, label: &str, pal: Palette) {
     if let Some(tex) = icons.get(ui.ctx(), path) {
         ui.image((tex.id(), Vec2::splat(20.0)));
     } else {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(5), pal.elevated);
-        let initial = file_name(path).chars().next().unwrap_or('A').to_ascii_uppercase().to_string();
+        let initial = label.chars().next().unwrap_or('A').to_ascii_uppercase().to_string();
         p.text(rect.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(11.0), pal.text_primary);
     }
 }
@@ -647,10 +711,31 @@ fn human(b: u64) -> String {
     }
 }
 
-fn file_name(p: &Path) -> String {
+fn raw_file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.display().to_string())
+}
+
+fn plain_outcome_label(o: RouteOutcome) -> &'static str {
+    match o {
+        RouteOutcome::Tunnel => "Uses VPN",
+        RouteOutcome::Direct => "Normal Internet",
+        RouteOutcome::BlockedIpv6 => "IPv6 Blocked (Safe)",
+        RouteOutcome::Unknown => "Not sure yet",
+    }
+}
+
+fn group_tooltip(name: &str, paths: &[PathBuf]) -> String {
+    if paths.len() <= 1 {
+        return paths.first().map(|p| p.display().to_string()).unwrap_or_else(|| name.to_string());
+    }
+    let names: Vec<String> = paths.iter().take(4).map(|p| raw_file_name(p)).collect();
+    if paths.len() > 4 {
+        format!("{name} (covers {} processes: {}, ...)", paths.len(), names.join(", "))
+    } else {
+        format!("{name} (covers {} processes: {})", paths.len(), names.join(", "))
+    }
 }
 
 impl eframe::App for App {
@@ -658,6 +743,8 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         theme::apply_theme(&ctx, self.theme_mode);
         let pal = theme::palette(self.theme_mode);
+
+        self.poll_live_ip_check();
 
         // Live polling: service every 2s, running apps every 1s (0 fps in demo).
         if self.demo.is_none() {
@@ -679,7 +766,7 @@ impl eframe::App for App {
 
         let focus_search = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
 
-        // Drag-and-drop .exe onto window adds app rule cleanly (hot-swaps with zero reconnect).
+        // Drag-and-drop .exe onto window adds app cleanly (hot-swaps with zero reconnect).
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -716,7 +803,6 @@ impl eframe::App for App {
             )
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    // Clean SplitVPN geometric shield brand badge.
                     let (mark, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
                     let p = ui.painter();
                     let mark_col = self
@@ -729,21 +815,21 @@ impl eframe::App for App {
                     widgets::draw_nav_icon(p, mark.center(), NavIcon::Shield, glyph_col);
 
                     ui.add_space(18.0);
-                    if widgets::nav_rail_button(ui, NavIcon::Shield, "Home & Map", self.nav == NavSection::Home, pal).clicked() {
+                    if widgets::nav_rail_button(ui, NavIcon::Shield, "Home & Globe", self.nav == NavSection::Home, pal).clicked() {
                         self.nav = NavSection::Home;
                     }
                     ui.add_space(6.0);
                     if widgets::nav_rail_button(
                         ui,
                         NavIcon::Activity,
-                        "Diagnostics (Rehearse, Stutter, Receipts)",
-                        self.nav == NavSection::Diagnostics,
+                        "Tools & Connection Status",
+                        self.nav == NavSection::Tools,
                         pal,
                     )
                     .clicked()
                     {
-                        self.nav = NavSection::Diagnostics;
-                        if self.diag_tab == DiagTab::Receipts {
+                        self.nav = NavSection::Tools;
+                        if self.tools_tab == ToolsTab::TrafficLog {
                             self.send(IpcRequest::GetReceipts);
                         }
                     }
@@ -751,7 +837,7 @@ impl eframe::App for App {
                     if widgets::nav_rail_button(
                         ui,
                         NavIcon::Sliders,
-                        "Settings (Profile, Lineage, Voice)",
+                        "Settings",
                         self.nav == NavSection::Settings,
                         pal,
                     )
@@ -760,13 +846,12 @@ impl eframe::App for App {
                         self.nav = NavSection::Settings;
                     }
 
-                    // Anchor theme button cleanly at bottom of the rail.
                     let rem = (ui.available_height() - 46.0).max(12.0);
                     ui.add_space(rem);
                     if widgets::nav_rail_button(
                         ui,
                         NavIcon::Theme,
-                        &format!("Switch theme (current: {})", self.theme_mode.label()),
+                        &format!("Switch color theme (current: {})", self.theme_mode.label()),
                         false,
                         pal,
                     )
@@ -777,9 +862,9 @@ impl eframe::App for App {
                 });
             });
 
-        // ---------------- 2. Clean Apps Sidebar (280px on Home)
+        // ---------------- 2. Grouped Apps Sidebar (280px on Home)
         if self.nav == NavSection::Home {
-            let rail_width = (ui.available_width() * 0.33).clamp(220.0, 286.0);
+            let rail_width = (ui.available_width() * 0.33).clamp(224.0, 288.0);
             egui::Panel::left("apps_sidebar")
                 .exact_size(rail_width)
                 .resizable(false)
@@ -790,31 +875,37 @@ impl eframe::App for App {
                         .stroke(Stroke::new(1.0, pal.hairline)),
                 )
                 .show(ui, |ui| {
+                    let Some(st) = self.state.clone() else {
+                        ui.label(RichText::new("Protected apps").size(14.0).strong().color(pal.text_primary));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
+                        return;
+                    };
+
+                    let protected_groups = self.app_meta.group_paths(&st.apps);
+
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Protected apps").size(14.0).strong().color(pal.text_primary));
-                        if let Some(st) = &self.state {
-                            ui.label(RichText::new(format!("{}", st.apps.len())).small().color(pal.text_secondary));
-                        }
+                        ui.label(
+                            RichText::new(format!("{}", protected_groups.len()))
+                                .small()
+                                .color(pal.text_secondary),
+                        );
                     });
                     ui.add_space(8.0);
                     widgets::search_input(ui, &mut self.filter, focus_search, pal);
                     ui.add_space(10.0);
 
-                    let Some(st) = self.state.clone() else {
-                        ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
-                        return;
-                    };
-
                     let mut apps = st.apps.clone();
                     let mut apps_changed = false;
                     let active_names: HashSet<String> = match &st.enforcement {
                         EnforcementState::Capturing { active_apps } => {
-                            active_apps.iter().map(|s| s.to_lowercase()).collect()
+                            active_apps.iter().map(|s| s.to_ascii_lowercase()).collect()
                         }
                         _ => HashSet::new(),
                     };
 
-                    if apps.is_empty() {
+                    if protected_groups.is_empty() {
                         egui::Frame::new()
                             .fill(pal.surface)
                             .stroke(Stroke::new(1.0, pal.hairline))
@@ -822,23 +913,23 @@ impl eframe::App for App {
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("Add an app below to protect it. Unselected apps always stay on your normal connection.")
+                                    RichText::new("Add an app below to protect it. Other apps stay on your normal internet.")
                                         .small()
                                         .color(pal.text_secondary),
                                 );
                             });
                     } else {
-                        let mut remove_idx: Option<usize> = None;
+                        let mut remove_keys: Option<HashSet<String>> = None;
+                        let f = self.filter.to_ascii_lowercase();
                         egui::ScrollArea::vertical().id_salt("protected_list").max_height(190.0).show(ui, |ui| {
-                            for (idx, path) in apps.iter().enumerate() {
-                                let name = file_name(path);
-                                if !self.filter.is_empty()
-                                    && !name.to_lowercase().contains(&self.filter.to_lowercase())
-                                {
+                            for grp in &protected_groups {
+                                if !f.is_empty() && !grp.display_name.to_ascii_lowercase().contains(&f) {
                                     continue;
                                 }
-                                let is_running = active_names.contains(&name.to_lowercase());
-                                // Flat, crisp Proton-style row with a dedicated non-overlapping `x` button!
+                                let is_running = grp
+                                    .paths
+                                    .iter()
+                                    .any(|p| active_names.contains(&raw_file_name(p).to_ascii_lowercase()));
                                 egui::Frame::new()
                                     .fill(pal.surface)
                                     .stroke(Stroke::new(1.0, pal.hairline))
@@ -846,54 +937,51 @@ impl eframe::App for App {
                                     .inner_margin(egui::Margin::symmetric(10, 7))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            draw_app_icon(ui, &mut self.icons, path, pal);
+                                            draw_app_icon(ui, &mut self.icons, &grp.primary_path, &grp.display_name, pal);
                                             let close_w = 28.0;
                                             let info_w = (ui.available_width() - close_w - 6.0).max(56.0);
-                                            let info_resp = ui
-                                                .allocate_ui_with_layout(
-                                                    Vec2::new(info_w, 30.0),
-                                                    egui::Layout::top_down(egui::Align::LEFT),
-                                                    |ui| {
-                                                        ui.set_min_width(info_w);
-                                                        ui.set_max_width(info_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(&name).size(13.0).strong().color(pal.text_primary),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        let (st_txt, st_col) = if is_running && st.tray_visual() == TrayVisualState::Protected {
-                                                            ("Protected", pal.protected)
-                                                        } else if is_running {
-                                                            ("Running", pal.accent_text)
-                                                        } else {
-                                                            ("Ready", pal.text_secondary)
-                                                        };
-                                                        ui.label(RichText::new(st_txt).small().color(st_col));
-                                                    },
-                                                )
-                                                .response;
-                                            if info_resp.interact(egui::Sense::click()).clicked() {
-                                                self.selected_app_idx = Some(idx);
-                                            }
-                                            // Dedicated click rect ONLY for `x` (100% reliable removal).
-                                            if widgets::icon_close_button(ui, &format!("Remove {name}"), pal).clicked() {
-                                                remove_idx = Some(idx);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(info_w, 30.0),
+                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                |ui| {
+                                                    ui.set_min_width(info_w);
+                                                    ui.set_max_width(info_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&grp.display_name)
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(pal.text_primary),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(group_tooltip(&grp.display_name, &grp.paths));
+                                                    let (st_txt, st_col) = if is_running && st.tray_visual() == TrayVisualState::Protected {
+                                                        ("Protected", pal.protected)
+                                                    } else if is_running {
+                                                        ("Running", pal.accent_text)
+                                                    } else {
+                                                        ("Ready", pal.text_secondary)
+                                                    };
+                                                    ui.label(RichText::new(st_txt).small().color(st_col));
+                                                },
+                                            );
+                                            if widgets::icon_close_button(ui, &format!("Remove {}", grp.display_name), pal).clicked() {
+                                                remove_keys = Some(grp.rule_keys.iter().cloned().collect());
                                             }
                                         });
                                     });
                                 ui.add_space(5.0);
                             }
                         });
-                        if let Some(rm) = remove_idx {
-                            apps.remove(rm);
+                        if let Some(rm) = remove_keys {
+                            apps.retain(|p| !rm.contains(&rules::normalize(p)));
                             apps_changed = true;
-                            self.selected_app_idx = if apps.is_empty() { None } else { Some(0) };
                         }
                     }
 
                     ui.add_space(6.0);
-                    if widgets::secondary_button(ui, "Browse for an .exe...", pal).clicked()
+                    if widgets::secondary_button(ui, "Add an app from disk...", pal).clicked()
                         && let Some(p) = rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()
                     {
                         let key = rules::normalize(&p);
@@ -910,30 +998,27 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Running apps").size(13.5).strong().color(pal.text_primary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let hint = if self.running_list_hovered {
-                                "Paused"
-                            } else {
-                                "Live"
-                            };
+                            let hint = if self.running_list_hovered { "Paused" } else { "Live" };
                             ui.label(RichText::new(hint).small().color(pal.text_secondary));
                         });
                     });
                     ui.add_space(6.0);
 
-                    let f = self.filter.to_lowercase();
+                    let f = self.filter.to_ascii_lowercase();
                     let chosen: HashSet<String> = apps.iter().map(|p| rules::normalize(p)).collect();
                     let scroll_out = egui::ScrollArea::vertical().id_salt("running_picker").show(ui, |ui| {
                         let mut visible_count = 0usize;
                         for r in self.running.items() {
-                            if chosen.contains(&r.key) {
+                            // Hide if every executable in this group is already protected.
+                            if r.rule_keys.iter().all(|k| chosen.contains(k)) {
                                 continue;
                             }
-                            if !f.is_empty() && !r.name.to_lowercase().contains(&f) {
+                            if !f.is_empty() && !r.name.to_ascii_lowercase().contains(&f) {
                                 continue;
                             }
                             visible_count += 1;
                             ui.horizontal(|ui| {
-                                draw_app_icon(ui, &mut self.icons, &r.path, pal);
+                                draw_app_icon(ui, &mut self.icons, &r.primary_path, &r.name, pal);
                                 let add_w = 56.0;
                                 let name_w = (ui.available_width() - add_w - 8.0).max(52.0);
                                 let name_col = if r.alive { pal.text_primary } else { pal.text_secondary };
@@ -944,12 +1029,17 @@ impl eframe::App for App {
                                         ui.set_min_width(name_w);
                                         ui.set_max_width(name_w);
                                         ui.add(egui::Label::new(RichText::new(&r.name).size(12.5).color(name_col)).truncate())
-                                            .on_hover_text(r.path.display().to_string());
+                                            .on_hover_text(group_tooltip(&r.name, &r.paths));
                                     },
                                 );
                                 if widgets::add_chip_button(ui, pal).clicked() {
-                                    apps.push(r.path.clone());
-                                    apps_changed = true;
+                                    for p in &r.paths {
+                                        let k = rules::normalize(p);
+                                        if !apps.iter().any(|x| rules::normalize(x) == k) {
+                                            apps.push(p.clone());
+                                            apps_changed = true;
+                                        }
+                                    }
                                 }
                             });
                             ui.add_space(3.0);
@@ -972,7 +1062,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(pal.canvas).inner_margin(egui::Margin::same(18)))
             .show(ui, |ui| match self.nav {
                 NavSection::Home => self.show_home_stage(ui, pal),
-                NavSection::Diagnostics => self.show_diagnostics_view(ui, pal),
+                NavSection::Tools => self.show_tools_view(ui, pal),
                 NavSection::Settings => self.show_settings_view(ui, pal),
             });
     }
@@ -980,7 +1070,7 @@ impl eframe::App for App {
 
 impl App {
     /// Zero-scroll Proton-inspired Home stage:
-    /// Hero Country + Quick Connect bar -> Full-height zoomable Globe -> Bottom quick-toggle dock.
+    /// Hero Country + Quick Connect bar -> Full-height Natural Earth Globe -> Bottom dock.
     fn show_home_stage(&mut self, ui: &mut egui::Ui, pal: Palette) {
         if let Some(err) = self.service_error.clone() {
             egui::Frame::new()
@@ -1013,7 +1103,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Rule trial active ({}s left): {}",
+                                "Test change active ({}s left): {}",
                                 trial.remaining_secs, trial.summary
                             ))
                             .strong()
@@ -1022,7 +1112,7 @@ impl App {
                         if widgets::secondary_button(ui, "Undo now", pal).clicked() {
                             self.send(IpcRequest::UndoTrial);
                         }
-                        if widgets::secondary_button(ui, "Keep", pal).clicked() {
+                        if widgets::secondary_button(ui, "Keep change", pal).clicked() {
                             self.send(IpcRequest::CommitTrial);
                         }
                     });
@@ -1030,10 +1120,11 @@ impl App {
             ui.add_space(10.0);
         }
 
-        // ---- Hero Connection Bar (Country Badge + Status + Bespoke Proton CTA)
+        // ---- Hero Connection Bar (Country Badge + Status + Quick Connect CTA)
         let v = st.tray_visual();
         let vc = status_color(v, pal);
         let loc = self.active_location(&st);
+        let grouped_app_count = self.app_meta.group_paths(&st.apps).len();
         let is_active_tunnel = matches!(
             v,
             TrayVisualState::Protected | TrayVisualState::Connecting | TrayVisualState::Blocked
@@ -1080,7 +1171,7 @@ impl App {
                     loc.display_title()
                 } else if v == TrayVisualState::Armed {
                     format!(
-                        "Armed · {}",
+                        "Ready · {}",
                         if st.use_own_config {
                             loc.display_title()
                         } else {
@@ -1094,19 +1185,21 @@ impl App {
                     DataPathState::Verified { rtt_ms: Some(ms), .. } => format!("  ·  {ms} ms"),
                     _ => String::new(),
                 };
+                let app_word = if grouped_app_count == 1 { "app" } else { "apps" };
                 let subline = if is_active_tunnel {
                     format!(
-                        "{}{}  ·  Down {}  ·  Up {}  ·  {} app(s)",
+                        "{}{}  ·  Down {}  ·  Up {}  ·  {} {}",
                         status_word(v),
                         rtt_part,
                         human(st.rx_bytes),
                         human(st.tx_bytes),
-                        st.apps.len()
+                        grouped_app_count,
+                        app_word,
                     )
-                } else if st.apps.is_empty() {
+                } else if grouped_app_count == 0 {
                     "Pick an app on the left, then click Quick Connect.".into()
                 } else {
-                    format!("{}  ·  {} app(s) selected", status_word(v), st.apps.len())
+                    format!("{}  ·  {} {} selected", status_word(v), grouped_app_count, app_word)
                 };
 
                 ui.horizontal(|ui| {
@@ -1148,19 +1241,19 @@ impl App {
 
         ui.add_space(12.0);
 
-        // ---- Full-Height Scroll-Isolated Zoomable Globe (Zero Page Scrollbar!)
+        // ---- Full-Height Scroll-Isolated Natural Earth Globe
         let dock_wide = ui.available_width() >= 530.0;
         let dock_reserved_h = if dock_wide { 74.0 } else { 112.0 };
         let globe_h = (ui.available_height() - dock_reserved_h).max(200.0);
         let routes = self.routes_for_globe(&st);
         if self.globe.show(ui, pal, &routes, globe_h).is_some() {
-            self.nav = NavSection::Diagnostics;
-            self.diag_tab = DiagTab::Stutter;
+            self.nav = NavSection::Tools;
+            self.tools_tab = ToolsTab::CallQuality;
         }
 
         ui.add_space(12.0);
 
-        // ---- Sleek Bottom Quick-Control Dock (Persisted Auto-Connect + Tunnel Mode + Optional DNS)
+        // ---- Sleek Bottom Quick-Control Dock
         egui::Frame::new()
             .fill(pal.surface)
             .stroke(Stroke::new(1.0, pal.hairline))
@@ -1173,7 +1266,7 @@ impl App {
                         self.send(IpcRequest::SetAutoConnect { enabled: ac });
                     }
                     ui.label(RichText::new("Auto-Connect").size(13.0).color(pal.text_primary))
-                        .on_hover_text("Remembered across disconnects and restarts. Automatically connects when protected apps open.");
+                        .on_hover_text("Automatically connects whenever one of your protected apps opens. Stays saved across restarts.");
 
                     ui.add_space(12.0);
 
@@ -1183,7 +1276,7 @@ impl App {
                     };
                     if let Some(picked_own) = widgets::segmented_two_way(
                         ui,
-                        "Personal WARP",
+                        "Free WARP",
                         right_lbl,
                         st.use_own_config,
                         pal,
@@ -1201,10 +1294,11 @@ impl App {
                         }
                     }
 
+                    let dns_tip = "Optional: sends website address lookups (DNS) through the VPN so your internet provider cannot see which sites you visit.";
                     if dock_wide {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("System DNS").size(13.0).color(pal.text_secondary))
-                                .on_hover_text("Optional: send system DNS queries (port 53) through the tunnel.");
+                            ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
+                                .on_hover_text(dns_tip);
                             let mut dns = st.tunnel_dns;
                             if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
                                 self.send(IpcRequest::SetConfig {
@@ -1228,29 +1322,29 @@ impl App {
                                 warp_tos_accepted: true,
                             });
                         }
-                        ui.label(RichText::new("System DNS").size(13.0).color(pal.text_secondary))
-                            .on_hover_text("Optional: send system DNS queries (port 53) through the tunnel.");
+                        ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
+                            .on_hover_text(dns_tip);
                     }
                 });
             });
     }
 
-    fn show_diagnostics_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
+    fn show_tools_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
         let Some(st) = self.state.clone() else {
             ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
             return;
         };
-        ui.label(RichText::new("Diagnostics & Rule Rehearsal").size(20.0).strong().color(pal.text_primary));
+        ui.label(RichText::new("Tools & Status").size(20.0).strong().color(pal.text_primary));
         ui.add_space(10.0);
 
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
-                (DiagTab::Rehearse, "Rehearse a Rule"),
-                (DiagTab::Stutter, "Stutter & Voice"),
-                (DiagTab::Receipts, "Why Direct? (Receipts)"),
-                (DiagTab::RouteCheck, "Route Check"),
+                (ToolsTab::Preview, "Preview Changes"),
+                (ToolsTab::CallQuality, "Call Quality & Speed"),
+                (ToolsTab::TrafficLog, "Traffic Log"),
+                (ToolsTab::TestConnection, "Test Connection"),
             ] {
-                let active = self.diag_tab == tab;
+                let active = self.tools_tab == tab;
                 let btn = egui::Button::new(
                     RichText::new(label)
                         .size(13.0)
@@ -1260,10 +1354,10 @@ impl App {
                 .fill(if active { pal.accent } else { pal.surface })
                 .stroke(Stroke::new(1.0, if active { pal.accent } else { pal.hairline }))
                 .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(110.0, 32.0));
+                .min_size(Vec2::new(118.0, 32.0));
                 if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.diag_tab = tab;
-                    if tab == DiagTab::Receipts {
+                    self.tools_tab = tab;
+                    if tab == ToolsTab::TrafficLog {
                         self.send(IpcRequest::GetReceipts);
                     }
                 }
@@ -1271,12 +1365,14 @@ impl App {
         });
         ui.add_space(12.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| match self.diag_tab {
-            DiagTab::Rehearse => self.show_rehearse_tab(ui, &st, pal),
-            DiagTab::Stutter => self.show_stutter_tab(ui, &st, pal),
-            DiagTab::Receipts => self.show_receipts_tab(ui, pal),
-            DiagTab::RouteCheck => self.show_route_check_tab(ui, pal),
-        });
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.tools_tab {
+                ToolsTab::Preview => self.show_preview_tab(ui, &st, pal),
+                ToolsTab::CallQuality => self.show_call_quality_tab(ui, &st, pal),
+                ToolsTab::TrafficLog => self.show_traffic_log_tab(ui, pal),
+                ToolsTab::TestConnection => self.show_test_connection_tab(ui, pal),
+            });
     }
 
     fn show_settings_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
@@ -1284,7 +1380,9 @@ impl App {
             ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
             return;
         };
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             ui.label(RichText::new("Settings").size(20.0).strong().color(pal.text_primary));
             ui.add_space(12.0);
 
@@ -1293,32 +1391,32 @@ impl App {
                 ui.add_space(8.0);
             }
 
-            // Connection & Profile card
+            // 1. VPN Connection card
             egui::Frame::new()
                 .fill(pal.surface)
                 .stroke(Stroke::new(1.0, pal.hairline))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Connection & WireGuard Profile").size(15.0).strong().color(pal.text_primary));
-                    ui.add_space(8.0);
+                    ui.label(RichText::new("VPN Connection").size(15.0).strong().color(pal.text_primary));
+                    ui.add_space(6.0);
                     let loc = self.active_location(&st);
                     ui.label(
-                        RichText::new(format!("Active location: {} ({})", loc.display_title(), loc.source_note))
+                        RichText::new(format!("Server location: {} ({})", loc.display_title(), loc.source_note))
                             .color(pal.text_secondary),
                     );
                     if let Some(ep) = &st.endpoint {
-                        ui.label(RichText::new(format!("Endpoint: {ep}")).monospace().small().color(pal.text_secondary));
+                        ui.label(RichText::new(format!("Server address: {ep}")).monospace().small().color(pal.text_secondary));
                     }
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
-                        if widgets::secondary_button(ui, "Import WireGuard .conf...", pal).clicked() {
+                        if widgets::secondary_button(ui, "Use custom WireGuard .conf...", pal).clicked() {
                             self.import_conf_dialog(&st);
                         }
-                        if widgets::secondary_button(ui, "Reconnect tunnel", pal).clicked() {
+                        if widgets::secondary_button(ui, "Reconnect VPN", pal).clicked() {
                             self.send(IpcRequest::ReconnectNow);
                         }
-                        if widgets::secondary_button(ui, "Export redacted support bundle", pal).clicked() {
+                        if widgets::secondary_button(ui, "Save support log", pal).clicked() {
                             self.send(IpcRequest::ExportRedactedSupport);
                         }
                     });
@@ -1326,25 +1424,34 @@ impl App {
 
             ui.add_space(12.0);
 
-            // Behavior & Protection card
+            // 2. Protection Preferences card (every toggle explained in plain English!)
             egui::Frame::new()
                 .fill(pal.surface)
                 .stroke(Stroke::new(1.0, pal.hairline))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Protection Behavior").size(15.0).strong().color(pal.text_primary));
-                    ui.add_space(10.0);
+                    ui.label(RichText::new("Protection Preferences").size(15.0).strong().color(pal.text_primary));
+                    ui.add_space(12.0);
 
+                    // Auto-Connect
                     ui.horizontal(|ui| {
                         let mut ac = st.auto_connect_enabled;
                         if widgets::toggle_switch(ui, &mut ac, pal).clicked() {
                             self.send(IpcRequest::SetAutoConnect { enabled: ac });
                         }
-                        ui.label(RichText::new("Auto-Connect when protected apps launch (saved across restarts)").color(pal.text_primary));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Auto-Connect").strong().color(pal.text_primary));
+                            ui.label(
+                                RichText::new("Automatically turn on the VPN whenever a protected app opens. Your choice stays saved after restarts.")
+                                    .small()
+                                    .color(pal.text_secondary),
+                            );
+                        });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
 
+                    // Protect Website Lookups (DNS)
                     ui.horizontal(|ui| {
                         let mut dns = st.tunnel_dns;
                         if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
@@ -1356,50 +1463,68 @@ impl App {
                                 warp_tos_accepted: true,
                             });
                         }
-                        ui.label(RichText::new("Send System DNS (port 53) through tunnel (optional)").color(pal.text_primary));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Protect Website Lookups (DNS)").strong().color(pal.text_primary));
+                            ui.label(
+                                RichText::new("Optional. Sends website address lookups through the VPN too, so your internet provider cannot see which sites you visit.")
+                                    .small()
+                                    .color(pal.text_secondary),
+                            );
+                        });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
 
+                    // Include App Helpers & Launchers
                     ui.horizontal(|ui| {
                         let mut lineage = st.protect_child_processes;
                         if widgets::toggle_switch(ui, &mut lineage, pal).clicked() {
                             self.send(IpcRequest::SetLineagePolicy { enabled: lineage });
                         }
-                        ui.label(RichText::new("Protect child helper processes spawned by selected launchers").color(pal.text_primary));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Include App Helpers & Launchers").strong().color(pal.text_primary));
+                            ui.label(
+                                RichText::new("Also protect extra background windows or games opened by a launcher you picked (like Steam or Discord). Anti-cheat tools are always left alone.")
+                                    .small()
+                                    .color(pal.text_secondary),
+                            );
+                        });
                     });
-                    ui.label(
-                        RichText::new(format!("Excluded anti-cheat/crash helpers: {}", DEFAULT_EXCLUDED_HELPERS.join(", ")))
-                            .small()
-                            .color(pal.text_secondary),
-                    );
                 });
 
             ui.add_space(12.0);
 
-            // Per-App Voice Priority card
-            if !st.apps.is_empty() {
+            // 3. Keep Voice Calls Smooth card
+            let protected_groups = self.app_meta.group_paths(&st.apps);
+            if !protected_groups.is_empty() {
                 egui::Frame::new()
                     .fill(pal.surface)
                     .stroke(Stroke::new(1.0, pal.hairline))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(16))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Outbound Voice Priority").size(15.0).strong().color(pal.text_primary));
+                        ui.label(RichText::new("Keep Voice Calls Smooth").size(15.0).strong().color(pal.text_primary));
                         ui.label(
-                            RichText::new("Selected apps jump ahead of bulk uploads inside the tunnel queue.")
+                            RichText::new("Give selected voice apps (like Discord) priority over large uploads so your mic stays clear while uploading files.")
                                 .small()
                                 .color(pal.text_secondary),
                         );
-                        ui.add_space(8.0);
-                        for path in &st.apps {
-                            let exe = file_name(path);
-                            let mut on = st.voice_priority_apps.iter().any(|v| v.eq_ignore_ascii_case(&exe));
+                        ui.add_space(10.0);
+                        for grp in &protected_groups {
+                            let exe_names: Vec<String> = grp.paths.iter().map(|p| raw_file_name(p)).collect();
+                            let mut on = exe_names.iter().any(|e| {
+                                st.voice_priority_apps.iter().any(|v| v.eq_ignore_ascii_case(e))
+                            });
                             ui.horizontal(|ui| {
                                 if widgets::toggle_switch(ui, &mut on, pal).clicked() {
-                                    self.send(IpcRequest::SetVoicePriority { app_name: exe.clone(), enabled: on });
+                                    for exe in &exe_names {
+                                        self.send(IpcRequest::SetVoicePriority {
+                                            app_name: exe.clone(),
+                                            enabled: on,
+                                        });
+                                    }
                                 }
-                                draw_app_icon(ui, &mut self.icons, path, pal);
-                                ui.label(RichText::new(&exe).color(pal.text_primary));
+                                draw_app_icon(ui, &mut self.icons, &grp.primary_path, &grp.display_name, pal);
+                                ui.label(RichText::new(&grp.display_name).color(pal.text_primary));
                             });
                             ui.add_space(4.0);
                         }
@@ -1408,46 +1533,56 @@ impl App {
         });
     }
 
-    fn show_rehearse_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
+    fn show_preview_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
         ui.label(
-            RichText::new("Compare Current vs Proposed policy side by side. Zero packets are sent and live rules stay untouched until you Start Trial or Apply.")
+            RichText::new("Test adding an app or changing DNS before turning it on. Shows what will use the VPN without disconnecting anything.")
                 .small()
                 .color(pal.text_secondary),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            if widgets::secondary_button(ui, "Rehearse adding .exe...", pal).clicked()
+            if widgets::secondary_button(ui, "Preview adding an app...", pal).clicked()
                 && let Some(p) = rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()
             {
                 self.start_rehearsal(ProposedRuleChange::AddApp { path: p });
             }
-            let dns_lbl = if st.tunnel_dns { "Rehearse DNS OFF" } else { "Rehearse DNS ON" };
+            let dns_lbl = if st.tunnel_dns {
+                "Preview Website Lookups OFF"
+            } else {
+                "Preview Website Lookups ON"
+            };
             if widgets::secondary_button(ui, dns_lbl, pal).clicked() {
                 self.start_rehearsal(ProposedRuleChange::SetTunnelDns { enabled: !st.tunnel_dns });
             }
-            if let Some(first_running) = self.running.items().first().map(|r| r.path.clone())
-                && widgets::secondary_button(ui, &format!("Rehearse {}", file_name(&first_running)), pal).clicked()
+            if let Some(first_running) = self.running.items().first().cloned()
+                && widgets::secondary_button(ui, &format!("Preview {}", first_running.name), pal).clicked()
             {
-                self.start_rehearsal(ProposedRuleChange::AddApp { path: first_running });
+                self.start_rehearsal(ProposedRuleChange::AddApp { path: first_running.primary_path });
             }
         });
         ui.add_space(10.0);
 
         let Some(report) = self.rehearsal_report.clone() else {
-            ui.label(RichText::new("Pick any candidate rule change above to preview its exact routing impact.").color(pal.text_secondary));
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Pick any option above to see how your apps would be routed before making a real change.")
+                            .color(pal.text_secondary),
+                    );
+                });
             return;
         };
 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&report.change_summary).strong().color(pal.text_primary));
             ui.label(
-                RichText::new(format!(
-                    "| {} decision(s) change | {} network packets sent",
-                    report.changed_count, report.network_packets_sent
-                ))
-                .monospace()
-                .small()
-                .color(pal.accent_text),
+                RichText::new(format!("|  {} app/setting change(s) previewed offline", report.changed_count))
+                    .small()
+                    .color(pal.accent_text),
             );
         });
         if let Some(note) = &report.unobserved_note {
@@ -1482,14 +1617,14 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&row.sample_label).strong().color(pal.text_primary));
                         if is_first {
-                            ui.label(RichText::new("[First changed decision]").small().strong().color(pal.accent_text));
+                            ui.label(RichText::new("Changed").small().strong().color(pal.accent_text));
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Current:").small().color(pal.text_secondary));
-                        ui.label(RichText::new(row.current.label()).monospace().strong().color(outcome_color(row.current)));
-                        ui.label(RichText::new("->  Proposed:").small().color(pal.text_secondary));
-                        ui.label(RichText::new(row.proposed.label()).monospace().strong().color(outcome_color(row.proposed)));
+                        ui.label(RichText::new("Now:").small().color(pal.text_secondary));
+                        ui.label(RichText::new(plain_outcome_label(row.current)).strong().color(outcome_color(row.current)));
+                        ui.label(RichText::new("->  After change:").small().color(pal.text_secondary));
+                        ui.label(RichText::new(plain_outcome_label(row.proposed)).strong().color(outcome_color(row.proposed)));
                     });
                     ui.label(RichText::new(&row.reason).small().color(pal.text_secondary));
                 });
@@ -1499,10 +1634,10 @@ impl App {
         if let Some(change) = self.rehearsal_change.clone() {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if widgets::secondary_button(ui, "Start 60s trial (auto-undo)", pal).clicked() {
+                if widgets::secondary_button(ui, "Try for 60s (auto-undo)", pal).clicked() {
                     self.send(IpcRequest::StartTrial { change: change.clone(), duration_secs: 60 });
                 }
-                if widgets::secondary_button(ui, "Apply permanently", pal).clicked() {
+                if widgets::secondary_button(ui, "Apply now", pal).clicked() {
                     let (apps, dns) = change.apply_to(&st.apps, st.tunnel_dns);
                     if apps != st.apps {
                         self.send(IpcRequest::SetApps { apps });
@@ -1519,7 +1654,7 @@ impl App {
                     self.rehearsal_change = None;
                     self.rehearsal_report = None;
                 }
-                if widgets::secondary_button(ui, "Discard", pal).clicked() {
+                if widgets::secondary_button(ui, "Cancel", pal).clicked() {
                     self.rehearsal_change = None;
                     self.rehearsal_report = None;
                 }
@@ -1527,33 +1662,51 @@ impl App {
         }
     }
 
-    fn show_stutter_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
+    fn show_call_quality_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
         ui.label(
-            RichText::new("Measured locally on this PC. External ISP hops beyond the WireGuard peer are outside SplitVPN's visibility.")
+            RichText::new("Live ping and upload speed while connected. Helps you spot if heavy uploads are causing lag during calls or games.")
                 .small()
                 .color(pal.text_secondary),
         );
         ui.add_space(6.0);
 
-        let prio_list = if st.voice_priority_apps.is_empty() {
-            "None selected".to_string()
+        let prio_names: Vec<String> = st
+            .voice_priority_apps
+            .iter()
+            .map(|n| apps::friendly_label_from_name(n))
+            .collect();
+        let prio_list = if prio_names.is_empty() {
+            "None yet (turn on in Settings > Keep Voice Calls Smooth)".to_string()
         } else {
-            st.voice_priority_apps.join(", ")
+            prio_names.join(", ")
         };
-        ui.label(
-            RichText::new(format!("Voice-priority apps: {prio_list}"))
-                .small()
-                .color(pal.accent_text),
-        );
-        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Priority voice apps: {prio_list}")).small().color(pal.accent_text));
+            if st.voice_priority_apps.is_empty() && widgets::secondary_button(ui, "Open Settings", pal).clicked() {
+                self.nav = NavSection::Settings;
+            }
+        });
+        ui.add_space(10.0);
 
         if st.stutter_samples.is_empty() {
-            ui.label(RichText::new("No local stutter samples recorded yet.").color(pal.text_secondary));
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    let msg = if st.tray_visual() == TrayVisualState::Protected {
+                        "Collecting live speed and ping readings... they will appear here in a second."
+                    } else {
+                        "Connect SplitVPN on the Home screen to see your live ping and upload speed here."
+                    };
+                    ui.label(RichText::new(msg).color(pal.text_primary));
+                });
             return;
         }
 
         let chart_w = ui.available_width().max(260.0);
-        let chart_h = 132.0;
+        let chart_h = 136.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), egui::Sense::hover());
         let p = ui.painter_at(rect);
         p.rect_filled(rect, CornerRadius::same(10), pal.surface);
@@ -1568,7 +1721,7 @@ impl App {
         p.text(
             egui::pos2(inner.left(), inner.top()),
             egui::Align2::LEFT_TOP,
-            "Bars: Bulk upload vs Voice priority | Line: Peer RTT (hatched = Unavailable)",
+            "Bars: Upload speed (normal vs voice)  |  Green line: Ping to VPN server",
             egui::FontId::proportional(11.0),
             pal.text_secondary,
         );
@@ -1633,19 +1786,19 @@ impl App {
         p.text(
             egui::pos2(inner.left(), inner.bottom()),
             egui::Align2::LEFT_BOTTOM,
-            "Hatched columns = Peer RTT Unavailable (never interpolated)",
+            "Striped columns = Ping not measured yet",
             egui::FontId::proportional(10.5),
             pal.warning,
         );
 
         ui.add_space(10.0);
         for s in st.stutter_samples.iter().rev().take(6) {
-            let rtt_txt = s.peer_rtt_ms.map(|m| format!("{m:>3} ms")).unwrap_or_else(|| "Unavailable".into());
+            let rtt_txt = s.peer_rtt_ms.map(|m| format!("{m:>3} ms")).unwrap_or_else(|| "Waiting".into());
             let delay_ms = s.local_queue_delay_us as f64 / 1000.0;
             ui.label(
                 RichText::new(format!(
-                    "-{:>2}s | Queue {:>4.2} ms | RTT {:<11} | Bulk {:>5} kbps | Voice {:>3} kbps | Preempted {} pkts",
-                    s.secs_ago, delay_ms, rtt_txt, s.bulk_kbps, s.voice_kbps, s.voice_preempted_pkts
+                    "-{:>2}s  |  Ping {:<7}  |  Upload {:>5} kbps  |  Voice {:>3} kbps  |  Queue delay {:>4.2} ms",
+                    s.secs_ago, rtt_txt, s.bulk_kbps, s.voice_kbps, delay_ms
                 ))
                 .monospace()
                 .small()
@@ -1654,27 +1807,42 @@ impl App {
         }
     }
 
-    fn show_receipts_tab(&mut self, ui: &mut egui::Ui, pal: Palette) {
+    fn show_traffic_log_tab(&mut self, ui: &mut egui::Ui, pal: Palette) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Content-free routing decisions (zero IPs or payloads stored)").small().color(pal.text_secondary));
+            ui.label(
+                RichText::new("Shows which apps recently used the VPN and which used your normal internet, and why. No websites or IPs are recorded.")
+                    .small()
+                    .color(pal.text_secondary),
+            );
             if widgets::secondary_button(ui, "Refresh", pal).clicked() {
                 self.send(IpcRequest::GetReceipts);
             }
-            if widgets::secondary_button(ui, "Export redacted bundle", pal).clicked() {
+            if widgets::secondary_button(ui, "Save support log", pal).clicked() {
                 self.send(IpcRequest::ExportRedactedSupport);
             }
         });
         ui.add_space(8.0);
         if self.receipts.is_empty() {
-            ui.label(RichText::new("No flow decisions recorded yet.").color(pal.text_secondary));
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("No recent app activity yet. Connect SplitVPN and open a protected app to see entries here.")
+                            .color(pal.text_secondary),
+                    );
+                });
             return;
         }
         for r in &self.receipts {
             let (badge, col) = match r.disposition {
-                Disposition::Tunnel => ("TUNNEL", pal.protected),
-                Disposition::Direct => ("DIRECT", pal.warning),
+                Disposition::Tunnel => ("VPN", pal.protected),
+                Disposition::Direct => ("NORMAL", pal.warning),
                 Disposition::Blocked => ("BLOCKED", pal.blocked),
             };
+            let clean_app = apps::friendly_label_from_name(&r.app_name);
             egui::Frame::new()
                 .fill(pal.surface)
                 .stroke(Stroke::new(1.0, pal.hairline))
@@ -1683,7 +1851,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(badge).monospace().strong().color(col));
-                        ui.label(RichText::new(format!("{} ({})", r.app_name, r.proto)).strong().color(pal.text_primary));
+                        ui.label(RichText::new(format!("{clean_app} ({})", r.proto)).strong().color(pal.text_primary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new(format!("{}s ago", r.age_secs)).monospace().small().color(pal.text_secondary));
                         });
@@ -1694,37 +1862,49 @@ impl App {
         }
     }
 
-    fn show_route_check_tab(&mut self, ui: &mut egui::Ui, pal: Palette) {
+    fn show_test_connection_tab(&mut self, ui: &mut egui::Ui, pal: Palette) {
         ui.label(
-            RichText::new("Nothing is sent automatically. Running a live check contacts https://api.ipify.org once through the selected route and once directly.")
+            RichText::new("Check your public IP address and verify your VPN status. Nothing is sent online until you click Check My IP.")
                 .small()
                 .color(pal.text_secondary),
         );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if widgets::secondary_button(ui, "Load offline sample", pal).clicked() {
-                self.load_offline_route_fixture();
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let checking = self.conn_test_rx.is_some();
+            if self.demo.is_some() {
+                if widgets::secondary_button(ui, "Preview sample result", pal).clicked() {
+                    self.load_demo_connection_sample();
+                }
+            } else {
+                let lbl = if checking { "Checking IP..." } else { "Check My IP" };
+                if widgets::secondary_button(ui, lbl, pal).clicked() && !checking {
+                    self.start_live_ip_check();
+                }
             }
-            if widgets::secondary_button(ui, "Clear", pal).clicked() {
-                self.route_check = None;
+            if self.conn_test.is_some() && widgets::secondary_button(ui, "Reset", pal).clicked() {
+                self.conn_test = None;
             }
         });
         ui.add_space(10.0);
-        if let Some(res) = &self.route_check {
+        if let Some(res) = &self.conn_test {
             egui::Frame::new()
                 .fill(pal.surface)
-                .stroke(Stroke::new(1.0, pal.hairline))
+                .stroke(Stroke::new(1.0, if res.is_ok { pal.protected } else { pal.hairline }))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(12))
+                .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
-                    if res.is_offline_fixture {
-                        ui.label(RichText::new("OFFLINE FIXTURE (SIMULATED)").small().strong().color(pal.warning));
+                    if res.is_demo_sample {
+                        ui.label(RichText::new("OFFLINE PREVIEW SAMPLE").small().strong().color(pal.warning));
                     }
-                    ui.label(RichText::new(&res.verdict).strong().color(pal.protected));
-                    ui.label(RichText::new(format!("Checked: {}", res.timestamp_label)).small().color(pal.text_secondary));
-                    ui.label(RichText::new(format!("Selected egress:   {}", res.selected_egress)).monospace().small());
-                    ui.label(RichText::new(format!("Unselected egress: {}", res.unselected_egress)).monospace().small());
-                    ui.label(RichText::new(format!("DNS scope:         {}", res.dns_scope)).small().color(pal.text_secondary));
+                    ui.label(
+                        RichText::new(&res.verdict)
+                            .strong()
+                            .color(if res.is_ok { pal.protected } else { pal.text_primary }),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("Normal internet IP:  {}", res.normal_ip)).monospace().small());
+                    ui.label(RichText::new(format!("VPN status:          {}", res.vpn_status)).small().color(pal.text_secondary));
+                    ui.label(RichText::new(format!("Website lookups:     {}", res.dns_status)).small().color(pal.text_secondary));
                 });
         }
     }
@@ -1755,39 +1935,38 @@ pub fn run(demo: Option<DemoScenario>, initial_theme: ThemeMode, zoom: f32) -> e
 mod tests {
     use super::*;
 
-    fn row(name: &str) -> (String, String, PathBuf) {
-        let p = PathBuf::from(format!(r"C:\Apps\{name}"));
-        (rules::normalize(&p), name.into(), p)
+    fn group(name: &str) -> AppGroup {
+        let p = PathBuf::from(format!(r"C:\Apps\{name}.exe"));
+        let rk = rules::normalize(&p);
+        AppGroup {
+            group_key: format!("stem:{}", name.to_ascii_lowercase()),
+            display_name: name.into(),
+            primary_path: p.clone(),
+            paths: vec![p],
+            rule_keys: vec![rk],
+        }
     }
 
     #[test]
     fn stable_running_list_freezes_on_hover_and_applies_anti_flicker_grace() {
         let mut list = StableRunningList::default();
         let t0 = Instant::now();
-        list.update(vec![row("Discord.exe"), row("opera.exe")], false, t0);
+        list.update(vec![group("Discord"), group("Opera GX")], false, t0);
         assert_eq!(list.items().len(), 2);
 
-        list.update(vec![row("opera.exe"), row("Steam.exe")], true, t0 + Duration::from_secs(1));
-        assert_eq!(list.items()[0].name, "Discord.exe");
+        list.update(vec![group("Opera GX"), group("Steam")], true, t0 + Duration::from_secs(1));
+        assert_eq!(list.items()[0].name, "Discord");
         assert_eq!(list.items().len(), 2);
 
         list.flush_if_unfrozen(false, t0 + Duration::from_secs(2));
         assert_eq!(list.items().len(), 3);
-        assert_eq!(list.items()[0].name, "Discord.exe");
+        assert_eq!(list.items()[0].name, "Discord");
         assert!(!list.items()[0].alive);
-        assert_eq!(list.items()[2].name, "Steam.exe");
+        assert_eq!(list.items()[2].name, "Steam");
 
-        list.update(vec![row("opera.exe"), row("Steam.exe")], false, t0 + Duration::from_secs(8));
+        list.update(vec![group("Opera GX"), group("Steam")], false, t0 + Duration::from_secs(8));
         assert_eq!(list.items().len(), 2);
-        assert_eq!(list.items()[0].name, "opera.exe");
-        assert_eq!(list.items()[1].name, "Steam.exe");
-    }
-
-    #[test]
-    fn filters_windows_system_noise_from_running_apps_picker() {
-        assert!(is_background_noise(r"c:\windows\system32\svchost.exe", "svchost.exe"));
-        assert!(is_background_noise(r"c:\apps\splitvpn-svc.exe", "splitvpn-svc.exe"));
-        assert!(is_background_noise(r"c:\apps\mqrdcrashpadhandler.exe", "MQRDCrashpadHandler.exe"));
-        assert!(!is_background_noise(r"c:\apps\discord\discord.exe", "Discord.exe"));
+        assert_eq!(list.items()[0].name, "Opera GX");
+        assert_eq!(list.items()[1].name, "Steam");
     }
 }
