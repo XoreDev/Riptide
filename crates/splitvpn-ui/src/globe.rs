@@ -65,11 +65,20 @@ pub struct GlobeView {
     pub center_lon_deg: f32,
     pub zoom: f32,
     pub is_hovered: bool,
+    target_lat_deg: Option<f32>,
+    target_lon_deg: Option<f32>,
 }
 
 impl Default for GlobeView {
     fn default() -> Self {
-        Self { center_lat_deg: 34.0, center_lon_deg: 26.0, zoom: 1.0, is_hovered: false }
+        Self {
+            center_lat_deg: 34.0,
+            center_lon_deg: 26.0,
+            zoom: 1.0,
+            is_hovered: false,
+            target_lat_deg: None,
+            target_lon_deg: None,
+        }
     }
 }
 
@@ -77,6 +86,14 @@ impl GlobeView {
     pub fn focus_on(&mut self, pt: &GeoPoint) {
         self.center_lat_deg = pt.lat_deg.clamp(-70.0, 70.0);
         self.center_lon_deg = wrap_lon(pt.lon_deg);
+        self.target_lat_deg = None;
+        self.target_lon_deg = None;
+    }
+
+    /// Smoothly fly the globe camera to `pt` over ~0.35s (0 fps once settled).
+    pub fn fly_to(&mut self, pt: &GeoPoint) {
+        self.target_lat_deg = Some(pt.lat_deg.clamp(-70.0, 70.0));
+        self.target_lon_deg = Some(wrap_lon(pt.lon_deg));
     }
 
     pub fn set_zoom(&mut self, z: f32) {
@@ -128,6 +145,21 @@ impl GlobeView {
             let scale = 0.42 / self.zoom;
             self.center_lon_deg = wrap_lon(self.center_lon_deg - d.x * scale);
             self.center_lat_deg = (self.center_lat_deg + d.y * scale).clamp(-75.0, 75.0);
+            self.target_lat_deg = None;
+            self.target_lon_deg = None;
+        } else if let (Some(tlat), Some(tlon)) = (self.target_lat_deg, self.target_lon_deg) {
+            let dlat = tlat - self.center_lat_deg;
+            let dlon = wrap_lon(tlon - self.center_lon_deg);
+            if dlat.abs() < 0.15 && dlon.abs() < 0.15 {
+                self.center_lat_deg = tlat;
+                self.center_lon_deg = tlon;
+                self.target_lat_deg = None;
+                self.target_lon_deg = None;
+            } else {
+                self.center_lat_deg += dlat * 0.18;
+                self.center_lon_deg = wrap_lon(self.center_lon_deg + dlon * 0.18);
+                ui.ctx().request_repaint();
+            }
         }
 
         // Smooth bounded scroll-wheel zoom when hovering the globe canvas AND consume
@@ -868,7 +900,7 @@ mod tests {
 
     #[test]
     fn orthographic_projection_culls_back_hemisphere() {
-        let g = GlobeView { center_lat_deg: 0.0, center_lon_deg: 0.0, zoom: 1.0, is_hovered: false };
+        let g = GlobeView { center_lat_deg: 0.0, center_lon_deg: 0.0, ..Default::default() };
         assert!(g.project(0.0, 0.0).is_some());
         assert!(g.project(0.0, 180.0).is_none());
     }
@@ -914,7 +946,7 @@ mod tests {
     #[test]
     fn natural_earth_globe_clips_and_triangulates_all_viewpoints() {
         for (lat, lon) in [(34.0, 26.0), (20.0, -90.0), (15.0, 120.0), (-25.0, 135.0)] {
-            let g = GlobeView { center_lat_deg: lat, center_lon_deg: lon, zoom: 1.0, is_hovered: false };
+            let g = GlobeView { center_lat_deg: lat, center_lon_deg: lon, ..Default::default() };
             let mut mesh = Mesh::default();
             for ring in LAND_POLYGONS {
                 let cam = g.ring_to_camera_subdivided(ring);

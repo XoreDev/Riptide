@@ -31,14 +31,18 @@ const SERVICE_RUNNING: u32 = 0x0000_0004;
 
 const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
 const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
+const SERVICE_ACCEPT_POWEREVENT: u32 = 0x0000_0040;
 const SERVICE_ACCEPT_SESSIONCHANGE: u32 = 0x0000_0080;
 const SERVICE_ACCEPT_PRESHUTDOWN: u32 = 0x0000_0100;
 
 const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
 const SERVICE_CONTROL_INTERROGATE: u32 = 0x0000_0004;
 const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005;
+const SERVICE_CONTROL_POWEREVENT: u32 = 0x0000_000D;
 const SERVICE_CONTROL_SESSIONCHANGE: u32 = 0x0000_000E;
 const SERVICE_CONTROL_PRESHUTDOWN: u32 = 0x0000_000F;
+const PBT_APMRESUMESUSPEND: u32 = 0x07;
+const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
 const WTS_SESSION_LOGOFF: u32 = 0x6;
 const WTS_CONSOLE_DISCONNECT: u32 = 0x2;
 
@@ -138,10 +142,11 @@ fn wide_z(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-type RunFn = fn(&AtomicBool, &AtomicBool);
+type RunFn = fn(&AtomicBool, &AtomicBool, &AtomicBool);
 static SERVICE_RUNNER: OnceLock<RunFn> = OnceLock::new();
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static SESSION_RESET_FLAG: AtomicBool = AtomicBool::new(false);
+static POWER_RESUME_FLAG: AtomicBool = AtomicBool::new(false);
 static STATUS_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn report_status(state: u32, exit_code: u32, wait_hint: u32) {
@@ -154,6 +159,7 @@ fn report_status(state: u32, exit_code: u32, wait_hint: u32) {
             | SERVICE_ACCEPT_SHUTDOWN
             | SERVICE_ACCEPT_PRESHUTDOWN
             | SERVICE_ACCEPT_SESSIONCHANGE
+            | SERVICE_ACCEPT_POWEREVENT
     } else {
         0
     };
@@ -189,6 +195,12 @@ unsafe extern "system" fn ctrl_handler(
             }
             0
         }
+        SERVICE_CONTROL_POWEREVENT => {
+            if event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND {
+                POWER_RESUME_FLAG.store(true, Ordering::SeqCst);
+            }
+            0
+        }
         SERVICE_CONTROL_INTERROGATE => 0,
         _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
     }
@@ -204,10 +216,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     report_status(SERVICE_START_PENDING, 0, 3000);
     STOP_FLAG.store(false, Ordering::SeqCst);
     SESSION_RESET_FLAG.store(false, Ordering::SeqCst);
+    POWER_RESUME_FLAG.store(false, Ordering::SeqCst);
     report_status(SERVICE_RUNNING, 0, 0);
 
     if let Some(runner) = SERVICE_RUNNER.get() {
-        runner(&STOP_FLAG, &SESSION_RESET_FLAG);
+        runner(&STOP_FLAG, &SESSION_RESET_FLAG, &POWER_RESUME_FLAG);
     }
 
     report_status(SERVICE_STOPPED, 0, 0);

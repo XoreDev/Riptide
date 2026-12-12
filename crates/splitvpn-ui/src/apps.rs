@@ -93,6 +93,93 @@ impl AppMetaCache {
         });
         groups
     }
+
+    /// Fast shallow scan of common Windows desktop install directories so users
+    /// can add apps BEFORE opening them (ideal for Auto-Connect).
+    pub fn discover_installed_apps(&mut self) -> Vec<AppGroup> {
+        let mut found: Vec<PathBuf> = Vec::new();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            roots.push(la.join("Programs"));
+            for sub in ["Discord", "Medal", "Roblox", "Telegram Desktop", "Slack", "BraveSoftware", "Google"] {
+                roots.push(la.join(sub));
+            }
+        }
+        if let Some(ra) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            for sub in ["Spotify", "Telegram Desktop", "Zoom"] {
+                roots.push(ra.join(sub));
+            }
+        }
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(pf) = std::env::var_os(env_key).map(PathBuf::from) {
+                for sub in [
+                    "Google\\Chrome\\Application",
+                    "Mozilla Firefox",
+                    "BraveSoftware\\Brave-Browser\\Application",
+                    "Opera",
+                    "Opera GX",
+                    "Steam",
+                    "VideoLAN\\VLC",
+                    "obs-studio\\bin\\64bit",
+                    "qBittorrent",
+                    "Epic Games\\Launcher\\Portal\\Binaries\\Win64",
+                    "LGHUB",
+                    "MSI Afterburner",
+                ] {
+                    roots.push(pf.join(sub));
+                }
+            }
+        }
+
+        const SKIP_SUBSTR: &[&str] = &[
+            "unins", "setup", "install", "update", "crash", "helper", "elevat",
+            "report", "dump", "redist", "vcredist", "dxsetup", "pythonw",
+        ];
+
+        for root in roots {
+            if !root.is_dir() || splitvpn_core::win::is_reparse_point(&root) {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&root) else { continue };
+            for ent in rd.flatten().take(40) {
+                let p = ent.path();
+                if splitvpn_core::win::is_reparse_point(&p) {
+                    continue;
+                }
+                if p.is_file() {
+                    maybe_push_installed(&p, SKIP_SUBSTR, &mut found);
+                } else if p.is_dir() {
+                    let Ok(sub_rd) = std::fs::read_dir(&p) else { continue };
+                    for sub_ent in sub_rd.flatten().take(24) {
+                        let sp = sub_ent.path();
+                        if sp.is_file() && !splitvpn_core::win::is_reparse_point(&sp) {
+                            maybe_push_installed(&sp, SKIP_SUBSTR, &mut found);
+                        }
+                    }
+                }
+                if found.len() >= 180 {
+                    break;
+                }
+            }
+        }
+        self.group_paths(&found)
+    }
+}
+
+fn maybe_push_installed(path: &Path, skip: &[&str], out: &mut Vec<PathBuf>) {
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if skip.iter().any(|s| lower.contains(s)) {
+        return;
+    }
+    let key = rules::normalize(path);
+    if is_background_noise(&key, &name) {
+        return;
+    }
+    out.push(path.to_path_buf());
 }
 
 /// Filter out Windows OS / background system noise from the Running Apps picker.

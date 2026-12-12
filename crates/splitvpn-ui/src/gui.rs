@@ -13,7 +13,7 @@
 use crate::apps::{self, AppGroup, AppMetaCache};
 use crate::globe::{self, ExitLocation, GeoPoint, GlobeView, RouteArc};
 use crate::icons::IconCache;
-use crate::theme::{self, Palette, ThemeMode};
+use crate::theme::{self, AccentPreset, Palette, ThemeMode};
 use crate::widgets::{self, NavIcon};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
 use splitvpn_core::geo::{self, TraceInfo};
@@ -45,6 +45,12 @@ pub enum DemoScenario {
     Rehearse,
     MultiExit,
     Stutter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerMode {
+    Running,
+    Installed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,8 +196,10 @@ impl StableRunningList {
 pub struct App {
     demo: Option<DemoScenario>,
     theme_mode: ThemeMode,
+    accent_preset: AccentPreset,
     nav: NavSection,
     tools_tab: ToolsTab,
+    picker_mode: PickerMode,
     state: Option<ServiceState>,
     receipts: Vec<DecisionReceipt>,
     service_error: Option<String>,
@@ -199,6 +207,8 @@ pub struct App {
     support_notice: Option<String>,
     last_poll: Instant,
     running: StableRunningList,
+    installed_apps: Vec<AppGroup>,
+    installed_scanned: bool,
     last_running_scan: Option<Instant>,
     running_list_hovered: bool,
     filter: String,
@@ -215,6 +225,11 @@ pub struct App {
     reveal_exit_ip: bool,
     last_titlebar_dark: Option<bool>,
     last_focused_exit_ip: Option<String>,
+    last_speed_sample: Option<(Instant, u64, u64)>,
+    live_rx_bps: u64,
+    live_tx_bps: u64,
+    palette_open: bool,
+    palette_query: String,
 }
 
 impl App {
@@ -222,8 +237,10 @@ impl App {
         let mut app = Self {
             demo,
             theme_mode,
+            accent_preset: AccentPreset::OceanCobalt,
             nav: NavSection::Home,
             tools_tab: ToolsTab::Preview,
+            picker_mode: PickerMode::Running,
             state: None,
             receipts: Vec::new(),
             service_error: None,
@@ -231,6 +248,8 @@ impl App {
             support_notice: None,
             last_poll: Instant::now() - Duration::from_secs(10),
             running: StableRunningList::default(),
+            installed_apps: Vec::new(),
+            installed_scanned: false,
             last_running_scan: None,
             running_list_hovered: false,
             filter: String::new(),
@@ -247,6 +266,11 @@ impl App {
             reveal_exit_ip: false,
             last_titlebar_dark: None,
             last_focused_exit_ip: None,
+            last_speed_sample: None,
+            live_rx_bps: 0,
+            live_tx_bps: 0,
+            palette_open: false,
+            palette_query: String::new(),
         };
         if let Some(sc) = demo {
             app.load_demo_scenario(sc);
@@ -456,6 +480,18 @@ impl App {
         }
         match IpcClient::request_once(PIPE_NAME, CLIENT_VERSION, &req) {
             Ok(IpcResponse::State { state }) => {
+                let now = Instant::now();
+                if let Some((prev_t, prev_rx, prev_tx)) = self.last_speed_sample {
+                    let dt = now.saturating_duration_since(prev_t).as_secs_f64();
+                    if dt >= 0.5 && state.rx_bytes >= prev_rx && state.tx_bytes >= prev_tx {
+                        self.live_rx_bps = ((state.rx_bytes - prev_rx) as f64 / dt).round() as u64;
+                        self.live_tx_bps = ((state.tx_bytes - prev_tx) as f64 / dt).round() as u64;
+                    } else if state.rx_bytes < prev_rx {
+                        self.live_rx_bps = 0;
+                        self.live_tx_bps = 0;
+                    }
+                }
+                self.last_speed_sample = Some((now, state.rx_bytes, state.tx_bytes));
                 self.state = Some(*state);
                 self.service_error = None;
             }
@@ -874,8 +910,8 @@ fn launch_elevated_service_install(svc_exe: &Path) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        theme::apply_theme(&ctx, self.theme_mode);
-        let pal = theme::palette(self.theme_mode);
+        theme::apply_theme(&ctx, self.theme_mode, self.accent_preset);
+        let pal = theme::palette_with_accent(self.theme_mode, self.accent_preset);
 
         let want_dark_bar = self.theme_mode != ThemeMode::Light;
         if self.last_titlebar_dark != Some(want_dark_bar) {
@@ -883,7 +919,7 @@ impl eframe::App for App {
             self.last_titlebar_dark = Some(want_dark_bar);
         }
 
-        // Auto-focus globe midpoint once whenever a newly verified exit location arrives.
+        // Smoothly fly globe midpoint once whenever a newly verified exit location arrives.
         if let Some(st) = &self.state
             && let Some(ex) = &st.verified_exit
             && self.last_focused_exit_ip.as_deref() != Some(ex.ip.as_str())
@@ -896,8 +932,20 @@ impl eframe::App for App {
                     lat_deg: (orig.lat_deg + elat) * 0.5,
                     lon_deg: (orig.lon_deg + elon) * 0.5,
                 };
-                self.globe.focus_on(&mid);
+                if self.demo.is_some() {
+                    self.globe.focus_on(&mid);
+                } else {
+                    self.globe.fly_to(&mid);
+                }
             }
+        }
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+        }
+        if self.palette_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.palette_open = false;
         }
 
         self.poll_live_ip_check();
@@ -1152,9 +1200,37 @@ impl eframe::App for App {
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Running apps").size(13.5).strong().color(pal.text_primary));
+                        let tab_btn = |ui: &mut egui::Ui, lbl: &str, active: bool| -> bool {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(lbl)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if active { pal.text_primary } else { pal.text_secondary }),
+                                )
+                                .fill(if active { pal.elevated } else { egui::Color32::TRANSPARENT })
+                                .stroke(Stroke::new(1.0, if active { pal.hairline } else { egui::Color32::TRANSPARENT }))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        };
+                        if tab_btn(ui, "Running", self.picker_mode == PickerMode::Running) {
+                            self.picker_mode = PickerMode::Running;
+                        }
+                        if tab_btn(ui, "Installed", self.picker_mode == PickerMode::Installed) {
+                            self.picker_mode = PickerMode::Installed;
+                            if !self.installed_scanned {
+                                self.installed_apps = self.app_meta.discover_installed_apps();
+                                self.installed_scanned = true;
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let hint = if self.running_list_hovered { "Paused" } else { "Live" };
+                            let hint = match self.picker_mode {
+                                PickerMode::Running if self.running_list_hovered => "Paused",
+                                PickerMode::Running => "Live",
+                                PickerMode::Installed => "Scan",
+                            };
                             ui.label(RichText::new(hint).small().color(pal.text_secondary));
                         });
                     });
@@ -1164,44 +1240,83 @@ impl eframe::App for App {
                     let chosen: HashSet<String> = apps.iter().map(|p| rules::normalize(p)).collect();
                     let scroll_out = egui::ScrollArea::vertical().id_salt("running_picker").show(ui, |ui| {
                         let mut visible_count = 0usize;
-                        for r in self.running.items() {
-                            // Hide if every executable in this group is already protected.
-                            if r.rule_keys.iter().all(|k| chosen.contains(k)) {
-                                continue;
-                            }
-                            if !f.is_empty() && !r.name.to_ascii_lowercase().contains(&f) {
-                                continue;
-                            }
-                            visible_count += 1;
-                            ui.horizontal(|ui| {
-                                draw_app_icon(ui, &mut self.icons, &r.primary_path, &r.name, pal);
-                                let add_w = 56.0;
-                                let name_w = (ui.available_width() - add_w - 8.0).max(52.0);
-                                let name_col = if r.alive { pal.text_primary } else { pal.text_secondary };
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(name_w, 24.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(name_w);
-                                        ui.set_max_width(name_w);
-                                        ui.add(egui::Label::new(RichText::new(&r.name).size(12.5).color(name_col)).truncate())
-                                            .on_hover_text(group_tooltip(&r.name, &r.paths));
-                                    },
-                                );
-                                if widgets::add_chip_button(ui, pal).clicked() {
-                                    for p in &r.paths {
-                                        let k = rules::normalize(p);
-                                        if !apps.iter().any(|x| rules::normalize(x) == k) {
-                                            apps.push(p.clone());
-                                            apps_changed = true;
+                        if self.picker_mode == PickerMode::Running {
+                            for r in self.running.items() {
+                                if r.rule_keys.iter().all(|k| chosen.contains(k)) {
+                                    continue;
+                                }
+                                if !f.is_empty() && !r.name.to_ascii_lowercase().contains(&f) {
+                                    continue;
+                                }
+                                visible_count += 1;
+                                ui.horizontal(|ui| {
+                                    draw_app_icon(ui, &mut self.icons, &r.primary_path, &r.name, pal);
+                                    let add_w = 56.0;
+                                    let name_w = (ui.available_width() - add_w - 8.0).max(52.0);
+                                    let name_col = if r.alive { pal.text_primary } else { pal.text_secondary };
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(name_w, 24.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(name_w);
+                                            ui.set_max_width(name_w);
+                                            ui.add(egui::Label::new(RichText::new(&r.name).size(12.5).color(name_col)).truncate())
+                                                .on_hover_text(group_tooltip(&r.name, &r.paths));
+                                        },
+                                    );
+                                    if widgets::add_chip_button(ui, pal).clicked() {
+                                        for p in &r.paths {
+                                            let k = rules::normalize(p);
+                                            if !apps.iter().any(|x| rules::normalize(x) == k) {
+                                                apps.push(p.clone());
+                                                apps_changed = true;
+                                            }
                                         }
                                     }
+                                });
+                                ui.add_space(3.0);
+                            }
+                            if visible_count == 0 {
+                                ui.label(RichText::new("No matching apps running.").small().color(pal.text_secondary));
+                            }
+                        } else {
+                            for g in &self.installed_apps {
+                                if g.rule_keys.iter().all(|k| chosen.contains(k)) {
+                                    continue;
                                 }
-                            });
-                            ui.add_space(3.0);
-                        }
-                        if visible_count == 0 {
-                            ui.label(RichText::new("No matching apps running.").small().color(pal.text_secondary));
+                                if !f.is_empty() && !g.display_name.to_ascii_lowercase().contains(&f) {
+                                    continue;
+                                }
+                                visible_count += 1;
+                                ui.horizontal(|ui| {
+                                    draw_app_icon(ui, &mut self.icons, &g.primary_path, &g.display_name, pal);
+                                    let add_w = 56.0;
+                                    let name_w = (ui.available_width() - add_w - 8.0).max(52.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(name_w, 24.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(name_w);
+                                            ui.set_max_width(name_w);
+                                            ui.add(egui::Label::new(RichText::new(&g.display_name).size(12.5).color(pal.text_primary)).truncate())
+                                                .on_hover_text(group_tooltip(&g.display_name, &g.paths));
+                                        },
+                                    );
+                                    if widgets::add_chip_button(ui, pal).clicked() {
+                                        for p in &g.paths {
+                                            let k = rules::normalize(p);
+                                            if !apps.iter().any(|x| rules::normalize(x) == k) {
+                                                apps.push(p.clone());
+                                                apps_changed = true;
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(3.0);
+                            }
+                            if visible_count == 0 {
+                                ui.label(RichText::new("No additional installed apps found. Use 'Add an app from disk...' above.").small().color(pal.text_secondary));
+                            }
                         }
                     });
                     self.running_list_hovered = ui.rect_contains_pointer(scroll_out.inner_rect);
@@ -1221,6 +1336,11 @@ impl eframe::App for App {
                 NavSection::Tools => self.show_tools_view(ui, pal),
                 NavSection::Settings => self.show_settings_view(ui, pal),
             });
+
+        // ---------------- 4. Quick Command Palette (Ctrl+K)
+        if self.palette_open {
+            self.show_command_palette(&ctx, pal);
+        }
     }
 }
 
@@ -1350,12 +1470,16 @@ impl App {
                 };
                 let app_word = if grouped_app_count == 1 { "app" } else { "apps" };
                 let subline = if is_active_tunnel {
+                    let traffic = if self.live_rx_bps >= 1024 || self.live_tx_bps >= 1024 {
+                        format!("{}/s down  ·  {}/s up", human(self.live_rx_bps), human(self.live_tx_bps))
+                    } else {
+                        format!("Down {}  ·  Up {}", human(st.rx_bytes), human(st.tx_bytes))
+                    };
                     format!(
-                        "{}{}  ·  Down {}  ·  Up {}  ·  {} {}",
+                        "{}{}  ·  {}  ·  {} {}",
                         status_word(v),
                         rtt_part,
-                        human(st.rx_bytes),
-                        human(st.tx_bytes),
+                        traffic,
                         grouped_app_count,
                         app_word,
                     )
@@ -1743,7 +1867,44 @@ impl App {
 
             ui.add_space(12.0);
 
-            // 3. Keep Voice Calls Smooth card
+            // 3. Appearance & Accent Color card
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Appearance").size(15.0).strong().color(pal.text_primary));
+                    ui.label(
+                        RichText::new("Pick an accent color and light or dark mode. Press Ctrl+K anytime for quick actions.")
+                            .small()
+                            .color(pal.text_secondary),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in AccentPreset::ALL {
+                            let active = self.accent_preset == preset;
+                            let sw = preset.swatch();
+                            let btn = egui::Button::new(
+                                RichText::new(preset.label())
+                                    .size(12.5)
+                                    .strong()
+                                    .color(if active { egui::Color32::WHITE } else { pal.text_primary }),
+                            )
+                            .fill(if active { sw } else { pal.elevated })
+                            .stroke(Stroke::new(if active { 1.5 } else { 1.0 }, if active { sw } else { pal.hairline }))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(88.0, 30.0));
+                            if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.accent_preset = preset;
+                            }
+                        }
+                    });
+                });
+
+            ui.add_space(12.0);
+
+            // 4. Keep Voice Calls Smooth card
             let protected_groups = self.app_meta.group_paths(&st.apps);
             if !protected_groups.is_empty() {
                 egui::Frame::new()
@@ -1973,7 +2134,7 @@ impl App {
 
         let chart_w = ui.available_width().max(260.0);
         let chart_h = 136.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), egui::Sense::hover());
+        let (rect, chart_resp) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), egui::Sense::hover());
         let p = ui.painter_at(rect);
         p.rect_filled(rect, CornerRadius::same(10), pal.surface);
         p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal.hairline), egui::StrokeKind::Inside);
@@ -2052,10 +2213,39 @@ impl App {
         p.text(
             egui::pos2(inner.left(), inner.bottom()),
             egui::Align2::LEFT_BOTTOM,
-            "Striped columns = Ping not measured yet",
+            "Striped columns = Ping not measured yet  |  Hover any bar for details",
             egui::FontId::proportional(10.5),
             pal.warning,
         );
+
+        // Interactive hover inspection across the live 1-Hz bars.
+        if let Some(mp) = chart_resp.hover_pos()
+            && inner.contains(mp)
+            && !st.stutter_samples.is_empty()
+        {
+            let idx = (((mp.x - inner.left()) / col_w).floor() as isize)
+                .clamp(0, st.stutter_samples.len() as isize - 1) as usize;
+            let s = &st.stutter_samples[idx];
+            let hi_x0 = inner.left() + idx as f32 * col_w;
+            let hi_x1 = hi_x0 + col_w;
+            p.rect_stroke(
+                egui::Rect::from_min_max(egui::pos2(hi_x0, plot_top), egui::pos2(hi_x1, plot_top + plot_h)),
+                CornerRadius::same(2),
+                Stroke::new(1.5, pal.accent_text),
+                egui::StrokeKind::Inside,
+            );
+            let rtt_s = s.peer_rtt_ms.map(|m| format!("{m} ms")).unwrap_or_else(|| "Waiting".into());
+            let tip = format!(
+                "{}s ago\nPing: {}\nUpload: {} kbps\nVoice: {} kbps\nQueue delay: {:.2} ms\nVoice preempted: {} pkts",
+                s.secs_ago,
+                rtt_s,
+                s.bulk_kbps,
+                s.voice_kbps,
+                s.local_queue_delay_us as f64 / 1000.0,
+                s.voice_preempted_pkts,
+            );
+            chart_resp.on_hover_text(tip);
+        }
 
         ui.add_space(10.0);
         for s in st.stutter_samples.iter().rev().take(6) {
@@ -2195,6 +2385,96 @@ impl App {
                             ui.end_row();
                         });
                 });
+        }
+    }
+
+    fn show_command_palette(&mut self, ctx: &egui::Context, pal: Palette) {
+        let mut open = self.palette_open;
+        egui::Window::new("Quick Actions (Ctrl+K)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 72.0))
+            .fixed_size(Vec2::new(420.0, 300.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .hint_text("Type a command (connect, disconnect, IP check, theme, settings)...")
+                        .desired_width(f32::INFINITY),
+                );
+                resp.request_focus();
+                ui.add_space(8.0);
+                let q = self.palette_query.to_ascii_lowercase();
+                let st = self.state.clone();
+                let actions: &[(&str, &str)] = &[
+                    ("Quick Connect VPN", "connect"),
+                    ("Disconnect VPN", "disconnect"),
+                    ("Check My IP (Test Connection)", "ip"),
+                    ("Toggle Auto-Connect", "autoconnect"),
+                    ("Toggle Protect Website Lookups (DNS)", "dns"),
+                    ("Switch Theme (Dark / Light / High Contrast)", "theme"),
+                    ("Open Tools & Status", "tools"),
+                    ("Open Settings", "settings"),
+                ];
+                let mut chosen: Option<&str> = None;
+                for &(label, id) in actions {
+                    if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).color(pal.text_primary))
+                                .fill(pal.elevated)
+                                .stroke(Stroke::new(1.0, pal.hairline))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(ui.available_width(), 32.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        chosen = Some(id);
+                    }
+                    ui.add_space(4.0);
+                }
+                if let Some(cmd) = chosen {
+                    match cmd {
+                        "connect" => self.send(IpcRequest::SetOverride { mode: OverrideMode::ManualAlwaysOn }),
+                        "disconnect" => self.send(IpcRequest::SetOverride { mode: OverrideMode::ExplicitlyOff }),
+                        "ip" => {
+                            self.nav = NavSection::Tools;
+                            self.tools_tab = ToolsTab::TestConnection;
+                            if self.demo.is_none() {
+                                self.start_live_ip_check();
+                            } else {
+                                self.load_demo_connection_sample();
+                            }
+                        }
+                        "autoconnect" => {
+                            if let Some(s) = &st {
+                                self.send(IpcRequest::SetAutoConnect { enabled: !s.auto_connect_enabled });
+                            }
+                        }
+                        "dns" => {
+                            if let Some(s) = &st {
+                                self.send(IpcRequest::SetConfig {
+                                    use_own_config: s.use_own_config,
+                                    config_name: s.config_name.clone(),
+                                    config_text: None,
+                                    tunnel_dns: !s.tunnel_dns,
+                                    warp_tos_accepted: true,
+                                });
+                            }
+                        }
+                        "theme" => self.theme_mode = self.theme_mode.next(),
+                        "tools" => self.nav = NavSection::Tools,
+                        "settings" => self.nav = NavSection::Settings,
+                        _ => {}
+                    }
+                    self.palette_open = false;
+                }
+            });
+        if !open {
+            self.palette_open = false;
         }
     }
 }

@@ -146,12 +146,105 @@ pub const HIGH_CONTRAST: Palette = Palette {
     globe_grid: Color32::from_rgb(0x66, 0x66, 0x66),
 };
 
-pub fn palette(mode: ThemeMode) -> Palette {
-    match mode {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccentPreset {
+    #[default]
+    OceanCobalt,
+    ForestEmerald,
+    WarmAmber,
+    SlateGraphite,
+    CoralRose,
+}
+
+impl AccentPreset {
+    pub const ALL: [AccentPreset; 5] = [
+        Self::OceanCobalt,
+        Self::ForestEmerald,
+        Self::WarmAmber,
+        Self::SlateGraphite,
+        Self::CoralRose,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OceanCobalt => "Ocean Blue",
+            Self::ForestEmerald => "Forest Green",
+            Self::WarmAmber => "Warm Amber",
+            Self::SlateGraphite => "Graphite",
+            Self::CoralRose => "Coral",
+        }
+    }
+
+    pub fn swatch(self) -> Color32 {
+        match self {
+            Self::OceanCobalt => Color32::from_rgb(0x22, 0x64, 0xDF),
+            Self::ForestEmerald => Color32::from_rgb(0x13, 0x86, 0x5B),
+            Self::WarmAmber => Color32::from_rgb(0xB8, 0x6E, 0x00),
+            Self::SlateGraphite => Color32::from_rgb(0x47, 0x55, 0x69),
+            Self::CoralRose => Color32::from_rgb(0xC9, 0x3B, 0x58),
+        }
+    }
+}
+
+pub fn palette_with_accent(mode: ThemeMode, preset: AccentPreset) -> Palette {
+    let mut p = match mode {
         ThemeMode::Dark => DARK,
         ThemeMode::Light => LIGHT,
-        ThemeMode::HighContrast => HIGH_CONTRAST,
+        ThemeMode::HighContrast => return HIGH_CONTRAST,
+    };
+    match (mode, preset) {
+        (_, AccentPreset::OceanCobalt) => {}
+        (ThemeMode::Dark, AccentPreset::ForestEmerald) => {
+            p.accent = Color32::from_rgb(0x13, 0x86, 0x5B);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0x4A, 0xDE, 0x9C);
+            p.focus_ring = p.accent_text;
+        }
+        (ThemeMode::Light, AccentPreset::ForestEmerald) => {
+            p.accent = Color32::from_rgb(0x11, 0x76, 0x50);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0x0E, 0x66, 0x45);
+            p.focus_ring = p.accent;
+        }
+        (ThemeMode::Dark, AccentPreset::WarmAmber) => {
+            p.accent = Color32::from_rgb(0xB4, 0x69, 0x06);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0xF6, 0xC1, 0x54);
+            p.focus_ring = p.accent_text;
+        }
+        (ThemeMode::Light, AccentPreset::WarmAmber) => {
+            p.accent = Color32::from_rgb(0x9E, 0x5B, 0x00);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0x8A, 0x4F, 0x00);
+            p.focus_ring = p.accent;
+        }
+        (ThemeMode::Dark, AccentPreset::SlateGraphite) => {
+            p.accent = Color32::from_rgb(0x47, 0x55, 0x69);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0xB8, 0xC5, 0xD9);
+            p.focus_ring = p.accent_text;
+        }
+        (ThemeMode::Light, AccentPreset::SlateGraphite) => {
+            p.accent = Color32::from_rgb(0x3B, 0x47, 0x58);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0x33, 0x3E, 0x4D);
+            p.focus_ring = p.accent;
+        }
+        (ThemeMode::Dark, AccentPreset::CoralRose) => {
+            p.accent = Color32::from_rgb(0xC6, 0x39, 0x55);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0xFF, 0x8A, 0xA0);
+            p.focus_ring = p.accent_text;
+        }
+        (ThemeMode::Light, AccentPreset::CoralRose) => {
+            p.accent = Color32::from_rgb(0xB5, 0x2E, 0x4A);
+            p.accent_fg = Color32::WHITE;
+            p.accent_text = Color32::from_rgb(0xA1, 0x24, 0x3E);
+            p.focus_ring = p.accent;
+        }
+        (ThemeMode::HighContrast, _) => {}
     }
+    p
 }
 
 /// Load native Windows 11 `Segoe UI Variable` / `Segoe UI` and `Cascadia Mono`
@@ -182,8 +275,8 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
-    let p = palette(mode);
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode, preset: AccentPreset) {
+    let p = palette_with_accent(mode, preset);
     let mut visuals = match mode {
         ThemeMode::Light => egui::Visuals::light(),
         ThemeMode::Dark | ThemeMode::HighContrast => egui::Visuals::dark(),

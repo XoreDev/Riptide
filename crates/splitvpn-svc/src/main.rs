@@ -908,7 +908,24 @@ impl ServiceRuntime {
     }
 }
 
-fn run_service_loop(stop: &AtomicBool, session_reset: &AtomicBool, pipe_name: &str, sddl: &str) {
+/// Pure kernel routing-table lookup (sends zero packets) returning the active
+/// default outbound IPv4 address so Wi-Fi <-> Ethernet roaming is detected fast.
+fn detect_default_local_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+fn run_service_loop(
+    stop: &AtomicBool,
+    session_reset: &AtomicBool,
+    power_resume: &AtomicBool,
+    pipe_name: &str,
+    sddl: &str,
+) {
     let data_root = match secure_data_root() {
         Ok(r) => r,
         Err(e) => {
@@ -1049,14 +1066,31 @@ fn run_service_loop(stop: &AtomicBool, session_reset: &AtomicBool, pipe_name: &s
         }
     });
 
-    // Main reconcile loop.
+    // Main reconcile loop (including sleep/wake & Wi-Fi <-> Ethernet roam recovery).
     let mut sys = sysinfo::System::new();
+    let mut last_local_ip = detect_default_local_ipv4();
+    let mut last_roam_check = Instant::now();
     while !stop.load(Ordering::Relaxed) && !stop_arc.load(Ordering::Relaxed) {
         if session_reset.swap(false, Ordering::SeqCst) {
             rt.lock().unwrap().reset_user_session();
         }
+        let mut need_roam_reconnect = power_resume.swap(false, Ordering::SeqCst);
+        if last_roam_check.elapsed() >= Duration::from_secs(5) {
+            last_roam_check = Instant::now();
+            let cur_ip = detect_default_local_ipv4();
+            if cur_ip.is_some() && cur_ip != last_local_ip {
+                last_local_ip = cur_ip;
+                need_roam_reconnect = true;
+            }
+        }
         {
             let mut guard = rt.lock().unwrap();
+            if need_roam_reconnect && guard.engine.is_some() {
+                // Keep WFP idle guard engaged while rebinding the UDP socket after roam/wake (zero leak window).
+                guard.ensure_idle_guard();
+                guard.stop_engine();
+                guard.verified_origin = None;
+            }
             guard.scan_running_selected(&mut sys);
             guard.reconcile(Instant::now());
         }
@@ -1077,8 +1111,8 @@ fn run_service_loop(stop: &AtomicBool, session_reset: &AtomicBool, pipe_name: &s
     }
 }
 
-fn scm_entry(stop: &AtomicBool, session_reset: &AtomicBool) {
-    run_service_loop(stop, session_reset, PIPE_NAME, SERVICE_PIPE_SDDL);
+fn scm_entry(stop: &AtomicBool, session_reset: &AtomicBool, power_resume: &AtomicBool) {
+    run_service_loop(stop, session_reset, power_resume, PIPE_NAME, SERVICE_PIPE_SDDL);
 }
 
 fn main() -> Result<()> {
@@ -1102,7 +1136,8 @@ fn main() -> Result<()> {
             println!("splitvpn-svc {SERVICE_VERSION} running in console mode on {PIPE_NAME}");
             let stop = AtomicBool::new(false);
             let session_reset = AtomicBool::new(false);
-            run_service_loop(&stop, &session_reset, PIPE_NAME, SERVICE_PIPE_SDDL);
+            let power_resume = AtomicBool::new(false);
+            run_service_loop(&stop, &session_reset, &power_resume, PIPE_NAME, SERVICE_PIPE_SDDL);
             Ok(())
         }
         Some("-h") | Some("--help") => {
