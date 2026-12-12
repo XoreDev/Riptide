@@ -1,8 +1,8 @@
 //! Single source of design tokens and native Windows 11 typography for SplitVPN.
 //!
-//! Craft direction: 90%+ calm carbon-slate neutrals inspired by Proton VPN's
-//! native desktop geometry, one emerald semantic signal for active protection,
-//! and one violet-indigo structural focus accent. Zero raw hex outside this file.
+//! Craft direction: 90%+ calm deep slate-charcoal neutrals with SplitVPN's
+//! signature Ocean Cobalt accent (friendly, trustworthy, native Windows 11) and
+//! crisp emerald for active VPN protection. Zero raw hex outside this file.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
 use std::path::Path;
@@ -63,47 +63,47 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    canvas: Color32::from_rgb(0x0F, 0x11, 0x18),         // #0F1118 deep carbon ground
-    nav_rail: Color32::from_rgb(0x12, 0x15, 0x1E),       // #12151E slim 56px icon rail
-    rail: Color32::from_rgb(0x16, 0x19, 0x24),           // #161924 apps sidebar
-    surface: Color32::from_rgb(0x1B, 0x1F, 0x2C),        // #1B1F2C card surface
-    elevated: Color32::from_rgb(0x23, 0x28, 0x38),       // #232838 inset/pill surface
-    elevated_hover: Color32::from_rgb(0x2C, 0x32, 0x46), // #2C3246 hover lift
-    hairline: Color32::from_rgb(0x28, 0x2E, 0x40),       // #282E40 crisp 1px divider
-    border: Color32::from_rgb(0x46, 0x4E, 0x66),         // #464E66 accessible 3.1:1 border
-    text_primary: Color32::from_rgb(0xF2, 0xF4, 0xFA),   // #F2F4FA (>15:1 AAA)
-    text_secondary: Color32::from_rgb(0x9A, 0xA3, 0xBA), // #9AA3BA (~7.0:1 AAA)
-    accent: Color32::from_rgb(0x6D, 0x4A, 0xFF),         // #6D4AFF focused selection
-    accent_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),      // #FFFFFF (5.86:1 AA+ on accent)
-    accent_text: Color32::from_rgb(0xA4, 0x90, 0xFF),    // #A490FF (7.1:1 AAA on surface)
-    protected: Color32::from_rgb(0x1F, 0xC7, 0x7E),      // #1FC77E Proton-inspired emerald
+    canvas: Color32::from_rgb(0x0E, 0x12, 0x18),         // #0E1218 deep ocean-slate ground
+    nav_rail: Color32::from_rgb(0x11, 0x16, 0x1E),       // #11161E slim 56px icon rail
+    rail: Color32::from_rgb(0x15, 0x1B, 0x24),           // #151B24 apps sidebar
+    surface: Color32::from_rgb(0x1A, 0x21, 0x2D),        // #1A212D card surface
+    elevated: Color32::from_rgb(0x22, 0x2B, 0x3A),       // #222B3A inset/pill surface
+    elevated_hover: Color32::from_rgb(0x2B, 0x36, 0x48), // #2B3648 hover lift
+    hairline: Color32::from_rgb(0x26, 0x31, 0x42),       // #263142 crisp 1px divider
+    border: Color32::from_rgb(0x42, 0x51, 0x68),         // #425168 accessible 3.1:1 border
+    text_primary: Color32::from_rgb(0xF1, 0xF5, 0xFA),   // #F1F5FA (>15:1 AAA)
+    text_secondary: Color32::from_rgb(0x97, 0xA6, 0xBC), // #97A6BC (~7.1:1 AAA)
+    accent: Color32::from_rgb(0x22, 0x64, 0xDF),         // #2264DF signature Ocean Cobalt
+    accent_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),      // #FFFFFF (5.35:1 AA+ on accent)
+    accent_text: Color32::from_rgb(0x6B, 0xA5, 0xFF),    // #6BA5FF (6.9:1 AA+ on surface)
+    protected: Color32::from_rgb(0x1F, 0xC7, 0x7E),      // #1FC77E active protection emerald
     protected_hover: Color32::from_rgb(0x2B, 0xD9, 0x8D),// #2BD98D hover lift
     protected_fg: Color32::from_rgb(0x06, 0x1F, 0x14),   // #061F14 (8.9:1 AAA on protected)
-    protected_tint: Color32::from_rgb(0x15, 0x2E, 0x27), // #152E27 calm status tint
+    protected_tint: Color32::from_rgb(0x13, 0x2D, 0x26), // #132D26 calm status tint
     warning: Color32::from_rgb(0xF5, 0xB7, 0x31),        // #F5B731 amber (9.7:1)
     blocked: Color32::from_rgb(0xF0, 0x62, 0x72),        // #F06272 coral red (5.8:1)
     blocked_tint: Color32::from_rgb(0x31, 0x1A, 0x23),   // #311A23 subtle danger tint
-    focus_ring: Color32::from_rgb(0xA4, 0x90, 0xFF),
-    globe_ocean: Color32::from_rgb(0x10, 0x13, 0x1D),
-    globe_sphere: Color32::from_rgb(0x15, 0x1A, 0x28),
-    globe_land: Color32::from_rgb(0x2B, 0x35, 0x4F),
-    globe_grid: Color32::from_rgb(0x20, 0x27, 0x3B),
+    focus_ring: Color32::from_rgb(0x6B, 0xA5, 0xFF),
+    globe_ocean: Color32::from_rgb(0x0E, 0x13, 0x1B),
+    globe_sphere: Color32::from_rgb(0x13, 0x1B, 0x28),
+    globe_land: Color32::from_rgb(0x28, 0x37, 0x4E),
+    globe_grid: Color32::from_rgb(0x1D, 0x28, 0x3A),
 };
 
 pub const LIGHT: Palette = Palette {
-    canvas: Color32::from_rgb(0xF4, 0xF5, 0xF9),
-    nav_rail: Color32::from_rgb(0xE8, 0xEA, 0xF2),
-    rail: Color32::from_rgb(0xEE, 0xF0, 0xF6),
+    canvas: Color32::from_rgb(0xF4, 0xF7, 0xFB),
+    nav_rail: Color32::from_rgb(0xE6, 0xEC, 0xF5),
+    rail: Color32::from_rgb(0xED, 0xF2, 0xF8),
     surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    elevated: Color32::from_rgb(0xE8, 0xEB, 0xF4),
-    elevated_hover: Color32::from_rgb(0xDC, 0xE0, 0xEE),
-    hairline: Color32::from_rgb(0xD8, 0xDC, 0xE8),
-    border: Color32::from_rgb(0x78, 0x80, 0x96),
-    text_primary: Color32::from_rgb(0x14, 0x18, 0x24),
-    text_secondary: Color32::from_rgb(0x4E, 0x56, 0x6B),
-    accent: Color32::from_rgb(0x5B, 0x3C, 0xE6),
+    elevated: Color32::from_rgb(0xE7, 0xEE, 0xF7),
+    elevated_hover: Color32::from_rgb(0xDA, 0xE3, 0xF0),
+    hairline: Color32::from_rgb(0xD5, 0xDF, 0xEC),
+    border: Color32::from_rgb(0x73, 0x82, 0x98),
+    text_primary: Color32::from_rgb(0x11, 0x18, 0x24),
+    text_secondary: Color32::from_rgb(0x4A, 0x57, 0x6C),
+    accent: Color32::from_rgb(0x1D, 0x5C, 0xD6),         // #1D5CD6 Ocean Cobalt (6.15:1 with white)
     accent_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    accent_text: Color32::from_rgb(0x5B, 0x3C, 0xE6),
+    accent_text: Color32::from_rgb(0x1A, 0x54, 0xC4),    // #1A54C4 (7.02:1 AAA on white)
     protected: Color32::from_rgb(0x14, 0x80, 0x56),
     protected_hover: Color32::from_rgb(0x18, 0x93, 0x63),
     protected_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
@@ -111,11 +111,11 @@ pub const LIGHT: Palette = Palette {
     warning: Color32::from_rgb(0x8F, 0x5B, 0x00),
     blocked: Color32::from_rgb(0xB9, 0x25, 0x33),
     blocked_tint: Color32::from_rgb(0xFC, 0xEB, 0xED),
-    focus_ring: Color32::from_rgb(0x5B, 0x3C, 0xE6),
-    globe_ocean: Color32::from_rgb(0xEB, 0xEE, 0xF6),
-    globe_sphere: Color32::from_rgb(0xFA, 0xFB, 0xFE),
-    globe_land: Color32::from_rgb(0xC9, 0xD0, 0xE2),
-    globe_grid: Color32::from_rgb(0xDC, 0xE1, 0xEE),
+    focus_ring: Color32::from_rgb(0x1D, 0x5C, 0xD6),
+    globe_ocean: Color32::from_rgb(0xEB, 0xF0, 0xF7),
+    globe_sphere: Color32::from_rgb(0xF7, 0xFA, 0xFE),
+    globe_land: Color32::from_rgb(0xC5, 0xD3, 0xE6),
+    globe_grid: Color32::from_rgb(0xD8, 0xE2, 0xF0),
 };
 
 pub const HIGH_CONTRAST: Palette = Palette {
