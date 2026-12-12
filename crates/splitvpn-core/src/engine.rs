@@ -53,6 +53,9 @@ struct Shared {
     /// Live hot-swappable app rules (adding/removing apps never restarts WireGuard).
     rules_gen: AtomicU64,
     rules: Mutex<Arc<AppRules>>,
+    /// When true, outbound TCP 1.1.1.1:443 from our own PID is steered through
+    /// the live WireGuard tunnel for exact exit IP/city/datacenter verification.
+    probe_own_pid: AtomicBool,
     stop: AtomicBool,
     stop_mu: Mutex<bool>,
     stop_cv: Condvar,
@@ -111,6 +114,13 @@ impl Owners for OsOwners {
     fn selected_v4(&mut self, p: u8, local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16)) -> Option<bool> {
         let from_flow = self.flow_index.flow_index.lock().unwrap().lookup_v4(p, local, remote);
         let pid = from_flow.or_else(|| self.table.pid_v4(proto(p)?, local, remote))?;
+        if p == PROTO_TCP
+            && remote == (Ipv4Addr::new(1, 1, 1, 1), 443)
+            && pid == std::process::id()
+            && self.flow_index.probe_own_pid.load(Ordering::Acquire)
+        {
+            return Some(true);
+        }
         Some(self.pid_selected(pid))
     }
     fn selected_v6(&mut self, p: u8, local_port: u16) -> Option<bool> {
@@ -218,6 +228,7 @@ impl Engine {
             flow_index: Mutex::new(FlowOwnerIndex::default()),
             rules_gen: AtomicU64::new(1),
             rules: Mutex::new(initial_rules.clone()),
+            probe_own_pid: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             stop_mu: Mutex::new(false),
             stop_cv: Condvar::new(),
@@ -283,6 +294,13 @@ impl Engine {
         self.shared.rules_gen.fetch_add(1, Ordering::Release);
     }
 
+    /// Return a lightweight handle that can temporarily steer our own PID's
+    /// HTTPS trace request to `1.1.1.1:443` through this live tunnel from a
+    /// background thread (never blocks packet processing).
+    pub fn probe_handle(&self) -> TunnelProbeHandle {
+        TunnelProbeHandle { shared: self.shared.clone() }
+    }
+
     pub fn stop(mut self) {
         self.halt();
     }
@@ -314,6 +332,27 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.halt();
+    }
+}
+
+/// Cloneable handle for running a single in-tunnel `1.1.1.1/cdn-cgi/trace`
+/// geolocation check on a background thread while the live tunnel is active.
+#[derive(Clone)]
+pub struct TunnelProbeHandle {
+    shared: Arc<Shared>,
+}
+
+impl TunnelProbeHandle {
+    pub fn fetch_exit_trace(&self, timeout: Duration) -> Result<crate::geo::TraceInfo> {
+        struct Guard(Arc<Shared>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.probe_own_pid.store(false, Ordering::Release);
+            }
+        }
+        self.shared.probe_own_pid.store(true, Ordering::Release);
+        let _guard = Guard(self.shared.clone());
+        crate::geo::fetch_cloudflare_trace(timeout)
     }
 }
 

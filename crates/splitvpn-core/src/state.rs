@@ -5,6 +5,7 @@
 //! v0.1 mismatch where the tray turned green immediately on `Engine::start`
 //! while the window checked handshake age.
 
+use crate::geo::TraceInfo;
 use crate::multi_exit::ExitSummary;
 use crate::rehearsal::ActiveTrialInfo;
 use crate::scheduler::StutterSample;
@@ -108,6 +109,10 @@ pub struct ServiceState {
     pub voice_priority_apps: Vec<String>,
     /// Chronological 1-Hz local stutter diagnostics samples (Ticket 9).
     pub stutter_samples: Vec<StutterSample>,
+    /// Verified live exit geolocation observed through the active tunnel.
+    pub verified_exit: Option<TraceInfo>,
+    /// Verified direct-ISP geolocation observed outside the tunnel.
+    pub verified_origin: Option<TraceInfo>,
 }
 
 impl ServiceState {
@@ -157,12 +162,17 @@ impl ServiceState {
                 _ => "SplitVPN: Armed, idle".into(),
             },
             TrayVisualState::Protected => {
-                let ep = self.endpoint.as_deref().unwrap_or("tunnel peer");
+                let where_txt = self
+                    .verified_exit
+                    .as_ref()
+                    .map(|e| e.display_place())
+                    .or_else(|| self.endpoint.clone())
+                    .unwrap_or_else(|| "VPN server".into());
                 let rtt = match &self.data_path {
-                    DataPathState::Verified { rtt_ms: Some(ms), .. } => format!(", {ms} ms RTT"),
+                    DataPathState::Verified { rtt_ms: Some(ms), .. } => format!(" ({ms} ms)"),
                     _ => String::new(),
                 };
-                format!("SplitVPN: Protected via {ep}{rtt}")
+                format!("SplitVPN: Protected via {where_txt}{rtt}")
             }
             TrayVisualState::Connecting => {
                 "SplitVPN: Handshake established, verifying data path".into()

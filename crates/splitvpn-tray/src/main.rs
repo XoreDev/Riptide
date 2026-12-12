@@ -48,10 +48,10 @@ const WM_TIMER: u32 = 0x0113;
 /// is never communicated by color alone (WCAG / Anti-Slop R-25).
 fn tray_icon_for(state: TrayVisualState) -> tray_icon::Icon {
     let (r, g, b) = match state {
-        TrayVisualState::Protected => (46u8, 196u8, 182u8), // Signal Teal
-        TrayVisualState::Armed => (92u8, 160u8, 152u8),     // Calm muted teal
-        TrayVisualState::Connecting => (240u8, 180u8, 41u8), // Amber
-        TrayVisualState::Blocked => (242u8, 109u8, 109u8),  // Coral red
+        TrayVisualState::Protected => (31u8, 199u8, 126u8), // Protected Emerald
+        TrayVisualState::Armed => (34u8, 100u8, 223u8),     // Ocean Cobalt
+        TrayVisualState::Connecting => (245u8, 183u8, 49u8), // Amber
+        TrayVisualState::Blocked => (240u8, 98u8, 114u8),   // Coral red
         TrayVisualState::Degraded => (240u8, 140u8, 41u8),  // Orange
         TrayVisualState::Off => (115u8, 125u8, 136u8),      // Slate grey
     };

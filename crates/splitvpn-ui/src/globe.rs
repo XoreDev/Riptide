@@ -5,6 +5,7 @@
 use crate::theme::Palette;
 use crate::world_map::LAND_POLYGONS;
 use eframe::egui::{self, Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use splitvpn_core::geo::TraceInfo;
 use std::f32::consts::{PI, TAU};
 
 pub const MIN_GLOBE_ZOOM: f32 = 1.0;
@@ -719,6 +720,32 @@ fn wrap_lon(mut lon: f32) -> f32 {
         lon += 360.0;
     }
     lon
+}
+
+/// Resolve exact connected location, preferring live tunnel-verified trace data
+/// (`ip`, `loc`, `colo`) before falling back to offline endpoint/filename hints.
+pub fn resolve_exit_location_verified(
+    verified: Option<&TraceInfo>,
+    endpoint: Option<&str>,
+    use_own_config: bool,
+    config_name: Option<&str>,
+) -> ExitLocation {
+    if let Some(tr) = verified {
+        let city_label = match (&tr.city, &tr.colo) {
+            (Some(c), Some(colo)) => format!("{c} · {colo}"),
+            (Some(c), None) => c.clone(),
+            (None, Some(colo)) => format!("Datacenter {colo}"),
+            (None, None) => String::new(),
+        };
+        return ExitLocation {
+            country_code: tr.country_code.clone(),
+            country_name: tr.country_name.clone(),
+            city_label,
+            coords: tr.coords(),
+            source_note: format!("Verified live through VPN ({})", tr.ip),
+        };
+    }
+    resolve_exit_location(endpoint, use_own_config, config_name)
 }
 
 /// Offline country & city resolver from endpoint IP prefix or imported `.conf`

@@ -14,6 +14,89 @@ mod theme;
 mod widgets;
 mod world_map;
 
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+
+const ERROR_ALREADY_EXISTS: i32 = 183;
+const SW_RESTORE: i32 = 9;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+    fn CloseHandle(h: *mut c_void) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+    fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut c_void,
+        attr: u32,
+        value: *const c_void,
+        size: u32,
+    ) -> i32;
+}
+
+struct SingleInstanceGuard(*mut c_void);
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Focus an already-running SplitVPN window instead of opening duplicates.
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let name = wide_z("Local\\SplitVPN-DesktopUI-SingleInstance-v1");
+    let h = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    if h.is_null() {
+        return None;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+        let title = wide_z("SplitVPN");
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        unsafe { CloseHandle(h) };
+        return None;
+    }
+    Some(SingleInstanceGuard(h))
+}
+
+/// Sync the native Windows 11 titlebar light/dark chrome with the active UI theme.
+pub fn sync_native_titlebar_theme(dark: bool) {
+    let title = wide_z("SplitVPN");
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if hwnd.is_null() {
+        return;
+    }
+    let val: i32 = if dark { 1 } else { 0 };
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut demo: Option<gui::DemoScenario> = None;
@@ -47,6 +130,16 @@ fn main() {
             _ => {}
         }
     }
+    // Single-instance lock applies to live user windows (allow parallel --demo captures).
+    let _guard = if demo.is_none() {
+        match acquire_single_instance() {
+            Some(g) => Some(g),
+            None => return,
+        }
+    } else {
+        None
+    };
+
     if let Err(e) = gui::run(demo, initial_theme, zoom) {
         eprintln!("{e}");
     }

@@ -16,6 +16,7 @@ use crate::icons::IconCache;
 use crate::theme::{self, Palette, ThemeMode};
 use crate::widgets::{self, NavIcon};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
+use splitvpn_core::geo::{self, TraceInfo};
 use splitvpn_core::ipc::{IpcClient, IpcRequest, IpcResponse, MAX_CONFIG_TEXT_BYTES, PIPE_NAME};
 use splitvpn_core::multi_exit::ExitSummary;
 use splitvpn_core::receipts::{DecisionReason, DecisionReceipt, Disposition, RulePreview};
@@ -66,7 +67,9 @@ struct ConnectionTestResult {
     verdict: String,
     is_ok: bool,
     normal_ip: String,
-    vpn_status: String,
+    normal_place: String,
+    vpn_ip: String,
+    vpn_place: String,
     dns_status: String,
     is_demo_sample: bool,
 }
@@ -206,8 +209,12 @@ pub struct App {
     icons: IconCache,
     app_meta: AppMetaCache,
     conn_test: Option<ConnectionTestResult>,
-    conn_test_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    conn_test_rx: Option<mpsc::Receiver<Result<TraceInfo, String>>>,
     origin_city: GeoPoint,
+    show_conn_details: bool,
+    reveal_exit_ip: bool,
+    last_titlebar_dark: Option<bool>,
+    last_focused_exit_ip: Option<String>,
 }
 
 impl App {
@@ -236,6 +243,10 @@ impl App {
             conn_test: None,
             conn_test_rx: None,
             origin_city: GeoPoint { label: "Your PC".into(), lat_deg: 25.2, lon_deg: 55.3 },
+            show_conn_details: false,
+            reveal_exit_ip: false,
+            last_titlebar_dark: None,
+            last_focused_exit_ip: None,
         };
         if let Some(sc) = demo {
             app.load_demo_scenario(sc);
@@ -351,6 +362,29 @@ impl App {
             } else {
                 Vec::new()
             },
+            verified_exit: if matches!(
+                scenario,
+                DemoScenario::Protected | DemoScenario::Rehearse | DemoScenario::MultiExit | DemoScenario::Stutter
+            ) {
+                Some(TraceInfo::from_coords(
+                    "185.159.157.42".into(),
+                    "NL".into(),
+                    "Netherlands".into(),
+                    Some("Amsterdam".into()),
+                    Some("AMS".into()),
+                    Some((52.37, 4.90)),
+                ))
+            } else {
+                None
+            },
+            verified_origin: Some(TraceInfo::from_coords(
+                "198.51.100.14".into(),
+                "AE".into(),
+                "United Arab Emirates".into(),
+                Some("Dubai".into()),
+                Some("DXB".into()),
+                Some((25.25, 55.36)),
+            )),
             ..Default::default()
         });
         self.receipts = vec![
@@ -493,20 +527,35 @@ impl App {
     }
 
     fn active_location(&self, st: &ServiceState) -> ExitLocation {
-        globe::resolve_exit_location(
+        globe::resolve_exit_location_verified(
+            st.verified_exit.as_ref(),
             st.endpoint.as_deref(),
             st.use_own_config,
             st.config_name.as_deref(),
         )
     }
 
+    fn effective_origin(&self, st: &ServiceState) -> GeoPoint {
+        if let Some(orig) = &st.verified_origin
+            && let Some((lat_deg, lon_deg)) = orig.coords()
+        {
+            let label = match &orig.city {
+                Some(c) => format!("Your PC ({c})"),
+                None => "Your PC".into(),
+            };
+            return GeoPoint { label, lat_deg, lon_deg };
+        }
+        self.origin_city.clone()
+    }
+
     fn routes_for_globe(&self, st: &ServiceState) -> Vec<RouteArc> {
+        let origin = self.effective_origin(st);
         if !st.exits.is_empty() {
             return st
                 .exits
                 .iter()
                 .map(|ex| RouteArc {
-                    origin: Some(self.origin_city.clone()),
+                    origin: Some(origin.clone()),
                     exit: globe::coarse_exit_for_endpoint(&ex.endpoint),
                     is_protected: ex.protected && !ex.blocked,
                     is_blocked: ex.blocked,
@@ -523,7 +572,7 @@ impl App {
                 };
                 let visual = st.tray_visual();
                 vec![RouteArc {
-                    origin: Some(self.origin_city.clone()),
+                    origin: Some(origin),
                     exit: loc.to_geo_point(),
                     is_protected: visual == TrayVisualState::Protected,
                     is_blocked: visual == TrayVisualState::Blocked,
@@ -560,7 +609,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.conn_test_rx = Some(rx);
         let _ = std::thread::Builder::new().name("ip-check".into()).spawn(move || {
-            let res = splitvpn_core::warp::fetch_direct_public_ip().map_err(|e| format!("{e:#}"));
+            let res = geo::fetch_cloudflare_trace(Duration::from_secs(5)).map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
     }
@@ -568,48 +617,72 @@ impl App {
     fn poll_live_ip_check(&mut self) {
         let Some(rx) = &self.conn_test_rx else { return };
         match rx.try_recv() {
-            Ok(Ok(normal_ip)) => {
+            Ok(Ok(direct)) => {
                 self.conn_test_rx = None;
-                let (vpn_status, dns_status, is_ok, verdict) = if let Some(st) = &self.state {
+                let normal_ip = direct.ip.clone();
+                let normal_place = direct.display_place();
+                let (vpn_ip, vpn_place, dns_status, is_ok, verdict) = if let Some(st) = &self.state {
                     let loc = self.active_location(st);
                     let connected = st.tray_visual() == TrayVisualState::Protected;
-                    let vpn_txt = if connected {
-                        match &st.endpoint {
-                            Some(ep) => format!("Connected to {} ({ep})", loc.display_title()),
-                            None => format!("Connected to {}", loc.display_title()),
-                        }
-                    } else {
-                        "Disconnected (turn on Quick Connect to protect your selected apps)".into()
-                    };
                     let dns_txt = if st.tunnel_dns {
                         "Website lookups (DNS) are protected through the VPN".into()
                     } else {
                         "Website lookups (DNS) use your normal internet (optional toggle in Settings)".into()
                     };
-                    let v = if connected {
-                        format!(
-                            "Working: normal apps use {}, while your {} protected app(s) route through {}.",
-                            normal_ip,
-                            self.app_meta.group_paths(&st.apps).len(),
-                            loc.display_title()
+                    if let Some(ex) = &st.verified_exit
+                        && connected
+                    {
+                        let differs = ex.ip != normal_ip;
+                        let v = if differs {
+                            format!(
+                                "PASS: Split tunnel verified. Protected apps exit in {} ({}) while normal apps stay on {} ({}).",
+                                ex.display_place(),
+                                ex.ip,
+                                normal_place,
+                                normal_ip
+                            )
+                        } else {
+                            format!(
+                                "Warning: VPN IP matches your normal IP ({normal_ip}). Try reconnecting or picking another server."
+                            )
+                        };
+                        (ex.ip.clone(), ex.display_place(), dns_txt, differs, v)
+                    } else if connected {
+                        (
+                            st.endpoint.clone().unwrap_or_else(|| "Verifying...".into()),
+                            loc.display_title(),
+                            dns_txt,
+                            true,
+                            format!(
+                                "Connected to {}. Normal internet IP is {normal_ip} ({normal_place}). Re-check in 2 seconds for exact VPN exit IP.",
+                                loc.display_title()
+                            ),
                         )
                     } else {
-                        format!("Normal internet IP detected ({normal_ip}). Connect SplitVPN to protect selected apps.")
-                    };
-                    (vpn_txt, dns_txt, connected, v)
+                        (
+                            "Not connected".into(),
+                            "Disconnected".into(),
+                            dns_txt,
+                            false,
+                            format!("Normal internet IP is {normal_ip} ({normal_place}). Click Quick Connect on Home to protect your apps."),
+                        )
+                    }
                 } else {
                     (
                         "Service offline".into(),
+                        "Unavailable".into(),
                         "Unknown".into(),
                         false,
-                        format!("Normal internet IP is {normal_ip}, but the SplitVPN service is not running."),
+                        format!("Normal internet IP is {normal_ip} ({normal_place}), but the SplitVPN service is not running."),
                     )
                 };
                 self.conn_test = Some(ConnectionTestResult {
                     verdict,
                     is_ok,
                     normal_ip,
-                    vpn_status,
+                    normal_place,
+                    vpn_ip,
+                    vpn_place,
                     dns_status,
                     is_demo_sample: false,
                 });
@@ -620,7 +693,9 @@ impl App {
                     verdict: format!("Could not check your IP right now: {err}"),
                     is_ok: false,
                     normal_ip: "Unavailable".into(),
-                    vpn_status: "Check internet connection and try again".into(),
+                    normal_place: "Check internet connection".into(),
+                    vpn_ip: "Unchecked".into(),
+                    vpn_place: "Unchecked".into(),
                     dns_status: "Unchecked".into(),
                     is_demo_sample: false,
                 });
@@ -634,13 +709,28 @@ impl App {
 
     fn load_demo_connection_sample(&mut self) {
         self.conn_test = Some(ConnectionTestResult {
-            verdict: "Sample preview: normal apps use your home IP while protected apps route through the VPN.".into(),
+            verdict: "PASS: Split tunnel verified (preview sample). Protected apps exit in Amsterdam while normal apps stay direct.".into(),
             is_ok: true,
-            normal_ip: "198.51.100.14 (Normal internet)".into(),
-            vpn_status: "Connected to Netherlands (Amsterdam) (104.28.218.187)".into(),
+            normal_ip: "198.51.100.14".into(),
+            normal_place: "Dubai, United Arab Emirates (DXB)".into(),
+            vpn_ip: "185.159.157.42".into(),
+            vpn_place: "Amsterdam, Netherlands (AMS)".into(),
             dns_status: "Website lookups (DNS) are protected through the VPN".into(),
             is_demo_sample: true,
         });
+    }
+
+    fn start_background_service(&mut self) {
+        let Some(svc_exe) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("splitvpn-svc.exe")))
+            .filter(|p| p.is_file())
+        else {
+            self.service_error = Some("Could not locate splitvpn-svc.exe next to splitvpn-ui.exe.".into());
+            return;
+        };
+        launch_elevated_service_install(&svc_exe);
+        self.quick_hint = Some("Requested administrator approval to start SplitVPN service. Click Retry in a second.".into());
     }
 
     fn import_conf_dialog(&mut self, st: &ServiceState) {
@@ -738,11 +828,77 @@ fn group_tooltip(name: &str, paths: &[PathBuf]) -> String {
     }
 }
 
+fn mask_ip(ip: &str) -> String {
+    let parts: Vec<&str> = ip.split('.').collect();
+    if parts.len() == 4 {
+        format!("{}.{}.***.***", parts[0], parts[1])
+    } else if ip.len() > 8 {
+        format!("{}...", &ip[..8])
+    } else {
+        ip.to_string()
+    }
+}
+
+fn launch_elevated_service_install(svc_exe: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            op: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let to_w = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let verb = to_w("runas");
+    let file: Vec<u16> = svc_exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params = to_w("--install");
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            0, // SW_HIDE
+        );
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::apply_theme(&ctx, self.theme_mode);
         let pal = theme::palette(self.theme_mode);
+
+        let want_dark_bar = self.theme_mode != ThemeMode::Light;
+        if self.last_titlebar_dark != Some(want_dark_bar) {
+            crate::sync_native_titlebar_theme(want_dark_bar);
+            self.last_titlebar_dark = Some(want_dark_bar);
+        }
+
+        // Auto-focus globe midpoint once whenever a newly verified exit location arrives.
+        if let Some(st) = &self.state
+            && let Some(ex) = &st.verified_exit
+            && self.last_focused_exit_ip.as_deref() != Some(ex.ip.as_str())
+        {
+            self.last_focused_exit_ip = Some(ex.ip.clone());
+            if let Some((elat, elon)) = ex.coords() {
+                let orig = self.effective_origin(st);
+                let mid = GeoPoint {
+                    label: "Mid".into(),
+                    lat_deg: (orig.lat_deg + elat) * 0.5,
+                    lon_deg: (orig.lon_deg + elon) * 0.5,
+                };
+                self.globe.focus_on(&mid);
+            }
+        }
 
         self.poll_live_ip_check();
 
@@ -1081,6 +1237,9 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&err).color(pal.blocked));
+                        if widgets::secondary_button(ui, "Start Background Service", pal).clicked() {
+                            self.start_background_service();
+                        }
                         if widgets::secondary_button(ui, "Retry", pal).clicked() {
                             self.poll_service();
                         }
@@ -1168,7 +1327,11 @@ impl App {
                 let headline = if let Some(prep) = &st.preparing_status {
                     prep.clone()
                 } else if is_active_tunnel {
-                    loc.display_title()
+                    if let Some(ex) = &st.verified_exit {
+                        ex.display_place()
+                    } else {
+                        loc.display_title()
+                    }
                 } else if v == TrayVisualState::Armed {
                     format!(
                         "Ready · {}",
@@ -1203,21 +1366,52 @@ impl App {
                 };
 
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            egui::Frame::new()
-                                .fill(badge_bg)
-                                .stroke(Stroke::new(1.0, if v == TrayVisualState::Protected { pal.protected } else { pal.hairline }))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(badge_code).monospace().size(12.5).strong().color(badge_fg));
-                                });
-                            ui.label(RichText::new(&headline).size(19.0).strong().color(pal.text_primary));
-                        });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&subline).size(12.5).color(if is_active_tunnel { vc } else { pal.text_secondary }));
-                    });
+                    let left_max = if hero_wide { (ui.available_width() - 186.0).max(200.0) } else { ui.available_width() };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_max, 46.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(left_max);
+                            ui.horizontal(|ui| {
+                                egui::Frame::new()
+                                    .fill(badge_bg)
+                                    .stroke(Stroke::new(1.0, if v == TrayVisualState::Protected { pal.protected } else { pal.hairline }))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(badge_code).monospace().size(12.5).strong().color(badge_fg));
+                                    });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&headline).size(18.0).strong().color(pal.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                if is_active_tunnel {
+                                    let det_lbl = if self.show_conn_details { "Hide" } else { "Details" };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(det_lbl).small().color(pal.accent_text))
+                                                .fill(pal.elevated)
+                                                .stroke(Stroke::new(1.0, pal.hairline))
+                                                .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.show_conn_details = !self.show_conn_details;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&subline).size(12.5).color(if is_active_tunnel { vc } else { pal.text_secondary }),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
                     if hero_wide {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             render_cta(ui, self);
@@ -1227,6 +1421,62 @@ impl App {
                 if !hero_wide {
                     ui.add_space(10.0);
                     render_cta(ui, self);
+                }
+
+                if is_active_tunnel && self.show_conn_details {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    let orig_pt = self.effective_origin(&st);
+                    let dist_txt = loc
+                        .coords
+                        .map(|ec| format!("{} km", geo::haversine_km((orig_pt.lat_deg, orig_pt.lon_deg), ec)))
+                        .unwrap_or_else(|| "Unknown".into());
+                    egui::Grid::new("conn_details_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Exact location").small().color(pal.text_secondary));
+                            ui.label(RichText::new(&headline).small().strong().color(pal.text_primary));
+                            ui.end_row();
+
+                            if let Some(ex) = &st.verified_exit {
+                                ui.label(RichText::new("VPN public IP").small().color(pal.text_secondary));
+                                ui.horizontal(|ui| {
+                                    let shown = if self.reveal_exit_ip { ex.ip.clone() } else { mask_ip(&ex.ip) };
+                                    ui.label(RichText::new(&shown).monospace().small().color(pal.protected));
+                                    let eye = if self.reveal_exit_ip { "Hide" } else { "Show" };
+                                    if ui.small_button(eye).clicked() {
+                                        self.reveal_exit_ip = !self.reveal_exit_ip;
+                                    }
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(ex.ip.clone());
+                                    }
+                                });
+                                ui.end_row();
+                            }
+
+                            if let Some(orig) = &st.verified_origin {
+                                ui.label(RichText::new("Your normal region").small().color(pal.text_secondary));
+                                ui.label(RichText::new(orig.display_place()).small().color(pal.text_primary));
+                                ui.end_row();
+                            }
+
+                            ui.label(RichText::new("Distance to server").small().color(pal.text_secondary));
+                            ui.label(RichText::new(dist_txt).small().color(pal.text_primary));
+                            ui.end_row();
+
+                            if let Some(ep) = &st.endpoint {
+                                ui.label(RichText::new("Server address").small().color(pal.text_secondary));
+                                ui.label(RichText::new(ep).monospace().small().color(pal.text_secondary));
+                                ui.end_row();
+                            }
+                            if let Some(tip) = &st.tunnel_ip {
+                                ui.label(RichText::new("Internal tunnel IP").small().color(pal.text_secondary));
+                                ui.label(RichText::new(tip).monospace().small().color(pal.text_secondary));
+                                ui.end_row();
+                            }
+                        });
                 }
 
                 if let Some(hint) = &self.quick_hint {
@@ -1554,10 +1804,26 @@ impl App {
             if widgets::secondary_button(ui, dns_lbl, pal).clicked() {
                 self.start_rehearsal(ProposedRuleChange::SetTunnelDns { enabled: !st.tunnel_dns });
             }
-            if let Some(first_running) = self.running.items().first().cloned()
-                && widgets::secondary_button(ui, &format!("Preview {}", first_running.name), pal).clicked()
-            {
-                self.start_rehearsal(ProposedRuleChange::AddApp { path: first_running.primary_path });
+            let running_choices: Vec<(String, PathBuf)> = self
+                .running
+                .items()
+                .iter()
+                .map(|r| (r.name.clone(), r.primary_path.clone()))
+                .collect();
+            if !running_choices.is_empty() {
+                let mut picked_path: Option<PathBuf> = None;
+                egui::ComboBox::from_id_salt("preview_running_app_picker")
+                    .selected_text("Pick a running app...")
+                    .show_ui(ui, |ui| {
+                        for (name, path) in &running_choices {
+                            if ui.selectable_label(false, name).clicked() {
+                                picked_path = Some(path.clone());
+                            }
+                        }
+                    });
+                if let Some(p) = picked_path {
+                    self.start_rehearsal(ProposedRuleChange::AddApp { path: p });
+                }
             }
         });
         ui.add_space(10.0);
@@ -1901,10 +2167,33 @@ impl App {
                             .strong()
                             .color(if res.is_ok { pal.protected } else { pal.text_primary }),
                     );
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(format!("Normal internet IP:  {}", res.normal_ip)).monospace().small());
-                    ui.label(RichText::new(format!("VPN status:          {}", res.vpn_status)).small().color(pal.text_secondary));
-                    ui.label(RichText::new(format!("Website lookups:     {}", res.dns_status)).small().color(pal.text_secondary));
+                    ui.add_space(8.0);
+                    egui::Grid::new("split_verify_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 5.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Normal internet IP").small().color(pal.text_secondary));
+                            ui.label(
+                                RichText::new(format!("{}  ({})", res.normal_ip, res.normal_place))
+                                    .monospace()
+                                    .small()
+                                    .color(pal.text_primary),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("Protected VPN IP").small().color(pal.text_secondary));
+                            ui.label(
+                                RichText::new(format!("{}  ({})", res.vpn_ip, res.vpn_place))
+                                    .monospace()
+                                    .small()
+                                    .color(if res.is_ok { pal.protected } else { pal.text_primary }),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("Website lookups (DNS)").small().color(pal.text_secondary));
+                            ui.label(RichText::new(&res.dns_status).small().color(pal.text_secondary));
+                            ui.end_row();
+                        });
                 });
         }
     }

@@ -6,6 +6,7 @@ mod scm;
 use anyhow::{bail, Context, Result};
 use splitvpn_core::config::WgConfig;
 use splitvpn_core::engine::{self, Engine};
+use splitvpn_core::geo::{self, TraceInfo};
 use splitvpn_core::ipc::{
     self, CallerIdentity, ErrorCode, IpcRequest, IpcResponse, MAX_APPS_COUNT,
     MAX_CONFIG_TEXT_BYTES, PIPE_NAME, SERVICE_PIPE_SDDL,
@@ -32,6 +33,7 @@ const MAX_IPC_WORKERS: usize = 16;
 const RECONNECT_COOLDOWN: Duration = Duration::from_secs(3);
 
 type PrepMsg = (u64, Result<WgConfig, String>);
+type GeoMsg = (u64, Option<TraceInfo>, Option<TraceInfo>);
 
 struct WorkerSlot(Arc<AtomicUsize>);
 impl Drop for WorkerSlot {
@@ -62,6 +64,10 @@ struct ServiceRuntime {
     tx_without_rx_since: Option<Instant>,
     verified_rtt_ms: Option<u32>,
     verified_at: Option<Instant>,
+    verified_exit: Option<TraceInfo>,
+    verified_origin: Option<TraceInfo>,
+    geo_rx: Option<mpsc::Receiver<GeoMsg>>,
+    last_geo_attempt: Option<Instant>,
     active_apps: Vec<String>,
     grace_remaining: Option<u64>,
     trial: TimedTrialTracker,
@@ -106,6 +112,10 @@ impl ServiceRuntime {
             tx_without_rx_since: None,
             verified_rtt_ms: None,
             verified_at: None,
+            verified_exit: None,
+            verified_origin: None,
+            geo_rx: None,
+            last_geo_attempt: None,
             active_apps: Vec::new(),
             grace_remaining: None,
             trial: TimedTrialTracker::default(),
@@ -195,6 +205,9 @@ impl ServiceRuntime {
         self.tx_without_rx_since = None;
         self.verified_rtt_ms = None;
         self.verified_at = None;
+        self.verified_exit = None;
+        self.geo_rx = None;
+        self.last_geo_attempt = None;
     }
 
     fn clear_blocker(&mut self) {
@@ -281,6 +294,9 @@ impl ServiceRuntime {
                 self.tx_without_rx_since = None;
                 self.verified_rtt_ms = None;
                 self.verified_at = None;
+                self.verified_exit = None;
+                self.geo_rx = None;
+                self.last_geo_attempt = None;
             }
             Err(e) => {
                 // Keep WFP guard engaged so selected apps stay safely blocked on engine failure.
@@ -408,6 +424,27 @@ impl ServiceRuntime {
             }
         }
 
+        // Poll background in-tunnel exit & direct origin trace probe.
+        if let Some(rx) = &self.geo_rx {
+            match rx.try_recv() {
+                Ok((gen_id, exit_info, origin_info)) => {
+                    self.geo_rx = None;
+                    if gen_id == self.ctrl.config_generation() && self.engine.is_some() {
+                        if exit_info.is_some() {
+                            self.verified_exit = exit_info;
+                        }
+                        if origin_info.is_some() {
+                            self.verified_origin = origin_info;
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.geo_rx = None;
+                }
+            }
+        }
+
         if let Some(eng) = &self.engine {
             let st = eng.stats();
             if let Some(rtt) = st.rtt_ms {
@@ -419,6 +456,32 @@ impl ServiceRuntime {
                 self.tx_without_rx_since = None;
             } else if st.tx_bytes > 0 && st.rx_bytes == 0 && st.handshake_age.is_some() {
                 self.tx_without_rx_since.get_or_insert(now);
+            }
+
+            // Once WireGuard handshake succeeds, probe exact exit city/country/IP through
+            // the live tunnel (once per session, retrying after 15s only on failure).
+            if st.handshake_age.is_some()
+                && self.verified_exit.is_none()
+                && self.geo_rx.is_none()
+                && self
+                    .last_geo_attempt
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
+            {
+                self.last_geo_attempt = Some(now);
+                let probe = eng.probe_handle();
+                let need_origin = self.verified_origin.is_none();
+                let cur_gen = self.ctrl.config_generation();
+                let (tx, rx) = mpsc::channel();
+                self.geo_rx = Some(rx);
+                let _ = std::thread::Builder::new().name("geo-probe".into()).spawn(move || {
+                    let exit_info = probe.fetch_exit_trace(Duration::from_secs(4)).ok();
+                    let origin_info = if need_origin {
+                        geo::fetch_cloudflare_trace(Duration::from_secs(4)).ok()
+                    } else {
+                        None
+                    };
+                    let _ = tx.send((cur_gen, exit_info, origin_info));
+                });
             }
 
             let elapsed = self
@@ -539,6 +602,8 @@ impl ServiceRuntime {
             protect_child_processes: self.settings.protect_child_processes,
             voice_priority_apps: self.settings.voice_priority_apps.clone(),
             stutter_samples: self.stutter_ring.snapshot(),
+            verified_exit: self.verified_exit.clone(),
+            verified_origin: self.verified_origin.clone(),
         }
     }
 
