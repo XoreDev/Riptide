@@ -165,7 +165,12 @@ impl Router {
             packet::set_dst_v4(pkt, dns);
         }
         packet::clamp_mss_v4(pkt, self.mss());
-        packet::fix_checksums_v4(pkt);
+        // S1: skip redundant pre-segmentation checksum ONLY for oversized
+        // unfragmented TCP (split_v4 recomputes per-segment checksums). Keep
+        // pre-checksum for all fitting packets and all fragmented UDP packets.
+        if !packet::will_tcp_segment_v4(pkt, self.cfg.mtu as usize) {
+            packet::fix_checksums_v4(pkt);
+        }
         Action::Tunnel
     }
 

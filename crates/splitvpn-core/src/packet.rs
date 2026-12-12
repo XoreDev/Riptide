@@ -248,6 +248,27 @@ pub fn clamp_mss_v4(pkt: &mut [u8], max_mss: u16) -> bool {
     false
 }
 
+/// Returns `true` iff `split_v4(pkt, mtu)` is guaranteed to take the TCP
+/// segmentation path (which recomputes IPv4 + TCP checksums on every emitted
+/// segment). Always returns `false` for UDP (whose transport checksum must be
+/// computed BEFORE IP fragmentation so it travels in fragment 0).
+pub fn will_tcp_segment_v4(pkt: &[u8], mtu: usize) -> bool {
+    let Some(h) = parse_v4(pkt) else { return false };
+    if h.total_len <= mtu || h.proto != PROTO_TCP || h.fragment {
+        return false;
+    }
+    let l4 = &pkt[h.ihl..h.total_len];
+    if l4.len() < 20 {
+        return false;
+    }
+    let data_off = ((l4[12] >> 4) as usize) * 4;
+    if data_off < 20 || data_off > l4.len() {
+        return false;
+    }
+    let hdr = h.ihl + data_off;
+    mtu.checked_sub(hdr).is_some_and(|mss| mss >= 8) && h.total_len > hdr
+}
+
 /// Split an IPv4 packet larger than `mtu` into packets that fit.
 /// Windows hands WinDivert TCP "super-packets" (segmentation offload) much
 /// larger than the MTU; the tunnel peer drops those. TCP is re-segmented
@@ -533,5 +554,112 @@ mod tests {
         bad[0] = 0x60;
         bad[6] = 60; // Destination Options (needs at least 8 bytes)
         assert!(parse_v6(&bad).is_none());
+    }
+
+    /// Independent RFC 791/793/768/1071 checksum oracle (does not share code with
+    /// `packet::fix_checksums_v4`) used to verify S1 across all sizes and edge cases.
+    fn independent_oracle_valid_v4(pkt: &[u8]) -> bool {
+        fn ones_comp(bytes: &[u8], init: u32) -> u16 {
+            let mut sum = init;
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                sum += u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+                i += 2;
+            }
+            if i < bytes.len() {
+                sum += (bytes[i] as u32) << 8;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+            return false;
+        }
+        let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+        let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+        if ihl < 20 || total_len < ihl || total_len > pkt.len() {
+            return false;
+        }
+        // IPv4 header checksum over header bytes (including checksum field) must fold to 0.
+        if ones_comp(&pkt[..ihl], 0) != 0 {
+            return false;
+        }
+        let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+        if (frag & 0x2000) != 0 || (frag & 0x1fff) != 0 {
+            return true; // Fragmented IPv4: transport checksum verified after reassembly
+        }
+        let proto = pkt[9];
+        if proto != PROTO_TCP && proto != PROTO_UDP {
+            return true;
+        }
+        let l4 = &pkt[ihl..total_len];
+        let mut pseudo = u32::from(u16::from_be_bytes([pkt[12], pkt[13]]))
+            + u32::from(u16::from_be_bytes([pkt[14], pkt[15]]))
+            + u32::from(u16::from_be_bytes([pkt[16], pkt[17]]))
+            + u32::from(u16::from_be_bytes([pkt[18], pkt[19]]))
+            + u32::from(proto)
+            + (l4.len() as u32);
+        let mut i = 0;
+        while i + 1 < l4.len() {
+            pseudo += u16::from_be_bytes([l4[i], l4[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < l4.len() {
+            pseudo += (l4[i] as u32) << 8;
+        }
+        while (pseudo >> 16) != 0 {
+            pseudo = (pseudo & 0xffff) + (pseudo >> 16);
+        }
+        !(pseudo as u16) == 0
+    }
+
+    #[test]
+    fn s1_skip_pre_checksum_matches_baseline_bit_for_bit_across_sizes() {
+        let mtu = 1280usize;
+        // Test fitting, boundary, odd, multi-segment, and near-64KiB TSO sizes.
+        for &payload_len in &[1usize, 17, 1239, 1240, 1241, 2481, 8192, 32768, 60000, 65495] {
+            let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+            let orig = tcp(A, 51234, B, 443, false, &payload);
+            let mut baseline = orig.clone();
+            let mut fast = orig;
+
+            // Baseline: rewrite src + full pre-checksum + split.
+            set_src_v4(&mut baseline, T);
+            fix_checksums_v4(&mut baseline).unwrap();
+            let base_segs = split_v4(&baseline, mtu).unwrap_or_else(|| vec![baseline.clone()]);
+
+            // S1 fast path: rewrite src + skip pre-checksum iff will_tcp_segment_v4 + split.
+            set_src_v4(&mut fast, T);
+            if !will_tcp_segment_v4(&fast, mtu) {
+                fix_checksums_v4(&mut fast).unwrap();
+            }
+            let fast_segs = split_v4(&fast, mtu).unwrap_or_else(|| vec![fast.clone()]);
+
+            assert_eq!(fast_segs, base_segs, "S1 output bytes diverged at payload_len={payload_len}");
+            let mut reassembled = Vec::with_capacity(payload_len);
+            let seq0 = u32::from_be_bytes(orig_seq(&base_segs[0]));
+            for (i, seg) in fast_segs.iter().enumerate() {
+                assert!(seg.len() <= mtu);
+                assert!(independent_oracle_valid_v4(seg), "oracle checksum failed at len={payload_len} seg={i}");
+                let seq = u32::from_be_bytes(orig_seq(seg));
+                assert_eq!(seq, seq0.wrapping_add(reassembled.len() as u32));
+                let psh_fin = seg[33] & (TCP_FIN | 0x08);
+                if i + 1 < fast_segs.len() {
+                    assert_eq!(psh_fin, 0, "PSH/FIN must only appear on final segment");
+                }
+                reassembled.extend_from_slice(&seg[40..]);
+            }
+            assert_eq!(reassembled, payload);
+        }
+
+        // Oversized UDP MUST NOT skip pre-checksum (transport checksum travels in fragment 0).
+        let big_udp = udp(A, 5000, B, 6000, &vec![0xAB; 4096]);
+        assert!(!will_tcp_segment_v4(&big_udp, mtu));
+    }
+
+    fn orig_seq(seg: &[u8]) -> [u8; 4] {
+        seg[24..28].try_into().unwrap()
     }
 }

@@ -270,12 +270,23 @@ fn capture_loop(s: Arc<Shared>, mut owners: OsOwners) {
                 s.packets_tunnelled.fetch_add(1, Ordering::Relaxed);
                 trace("OUT tun", p, addr.if_idx());
                 let pieces = crate::packet::split_v4(p, s.mtu);
-                let mut t = s.tunn.lock().unwrap();
-                let mut send = |piece: &[u8]| match t.encapsulate(piece, &mut out) {
-                    TunnResult::WriteToNetwork(d) => s.send_udp(d),
-                    TunnResult::Err(e) => s.error(format!("encrypt: {e:?}")),
-                    // Done = queued until the handshake finishes.
-                    _ => {}
+                // S2: release `tunn` lock BEFORE calling Winsock `send_udp` so
+                // outbound kernel I/O never blocks `rx_loop` decryption.
+                let mut send = |piece: &[u8]| {
+                    let wire_len = {
+                        let mut t = s.tunn.lock().unwrap();
+                        match t.encapsulate(piece, &mut out) {
+                            TunnResult::WriteToNetwork(d) => Some(d.len()),
+                            TunnResult::Err(e) => {
+                                s.error(format!("encrypt: {e:?}"));
+                                None
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(len) = wire_len {
+                        s.send_udp(&out[..len]);
+                    }
                 };
                 match &pieces {
                     Some(list) => list.iter().for_each(|x| send(x)),
@@ -304,29 +315,51 @@ fn rx_loop(s: Arc<Shared>) {
         if from != s.endpoint {
             continue;
         }
-        let mut t = s.tunn.lock().unwrap();
+        // S2: NEVER hold `s.tunn` lock while calling `deliver()` (`s.router` +
+        // `WinDivertSend`) or `s.send_udp()`. Each step unlocks before I/O.
         let mut first = true;
         loop {
-            let res = if first {
-                t.decapsulate(Some(from.ip()), &buf[..n], &mut out)
-            } else {
-                t.decapsulate(None, &[], &mut out)
+            enum Step {
+                SendNet(usize),
+                DeliverV4(usize),
+                LogV6(usize),
+                Done,
+            }
+            let step = {
+                let mut t = s.tunn.lock().unwrap();
+                let res = if first {
+                    t.decapsulate(Some(from.ip()), &buf[..n], &mut out)
+                } else {
+                    t.decapsulate(None, &[], &mut out)
+                };
+                first = false;
+                match res {
+                    TunnResult::WriteToNetwork(d) => Step::SendNet(d.len()),
+                    TunnResult::WriteToTunnelV4(p, _) => Step::DeliverV4(p.len()),
+                    TunnResult::WriteToTunnelV6(p, _) => Step::LogV6(p.len()),
+                    TunnResult::Done => Step::Done,
+                    TunnResult::Err(e) => {
+                        s.error(format!("decrypt: {e:?}"));
+                        Step::Done
+                    }
+                }
             };
-            first = false;
-            match res {
-                TunnResult::WriteToNetwork(d) => {
-                    s.send_udp(d);
+            match step {
+                Step::SendNet(len) => {
+                    s.send_udp(&out[..len]);
                     continue; // flush queued packets
                 }
-                TunnResult::WriteToTunnelV4(p, _) => {
-                    trace("IN  raw", p, 0);
-                    deliver(&s, p)
+                Step::DeliverV4(len) => {
+                    trace("IN  raw", &out[..len], 0);
+                    deliver(&s, &mut out[..len]);
+                    break;
                 }
-                TunnResult::WriteToTunnelV6(p, _) => trace("IN  v6 (ignored)", p, 0),
-                TunnResult::Done => {}
-                TunnResult::Err(e) => s.error(format!("decrypt: {e:?}")),
+                Step::LogV6(len) => {
+                    trace("IN  v6 (ignored)", &out[..len], 0);
+                    break;
+                }
+                Step::Done => break,
             }
-            break;
         }
     }
 }
