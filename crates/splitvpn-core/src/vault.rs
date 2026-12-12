@@ -244,29 +244,106 @@ pub fn migrate_plaintext_secret(src_plaintext: &Path, dst_vault: &Path, purpose:
 }
 
 /// Scrub secret material (WireGuard private/preshared keys, WARP access tokens,
-/// standalone 44-char base64 32-byte keys, and Windows user profile names) from
+/// Bearer headers, mid-line key/token assignments, standalone 44-char base64
+/// 32-byte keys, Windows user profile names, SIDs, and raw IPv4 literals) from
 /// any diagnostic log or support bundle before export.
 pub fn redact_diagnostics(input: &str) -> String {
     let mut out_lines = Vec::new();
     for line in input.lines() {
-        let lower = line.to_ascii_lowercase();
-        let trimmed = lower.trim_start();
-        let is_secret_kv = trimmed.starts_with("privatekey")
-            || trimmed.starts_with("presharedkey")
-            || trimmed.starts_with("private_key")
-            || trimmed.starts_with("access_token")
-            || trimmed.starts_with("token");
-        if is_secret_kv && let Some((k, _)) = line.split_once('=') {
-            out_lines.push(format!("{k}= [REDACTED]"));
-            continue;
-        }
-        // Scrub Windows usernames in paths: C:\Users\<name>\ -> C:\Users\<user>\
-        let mut s = redact_windows_users(line);
-        // Scrub any standalone 44-char WireGuard base64 key tokens ending in '='.
+        let mut s = redact_kv_secrets(line);
+        s = redact_bearer_tokens(&s);
+        s = redact_windows_users(&s);
         s = redact_base64_keys(&s);
+        s = redact_sids(&s);
+        s = redact_ipv4_literals(&s);
         out_lines.push(s);
     }
     out_lines.join("\n")
+}
+
+fn redact_kv_secrets(line: &str) -> String {
+    const KEYS: &[&str] = &["privatekey", "presharedkey", "private_key", "preshared_key", "access_token", "token"];
+    let mut out = line.to_string();
+    for key in KEYS {
+        let mut start = 0usize;
+        while start < out.len() {
+            let lower = out[start..].to_ascii_lowercase();
+            let Some(rel) = lower.find(key) else { break };
+            let pos = start + rel;
+            // Ensure word boundary before key (not e.g. `tokenizer`)
+            let prev_ok = pos == 0 || !out.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after_key = pos + key.len();
+            if !prev_ok || after_key >= out.len() {
+                start = after_key;
+                continue;
+            }
+            // Skip optional quotes and spaces, then require '=' or ':'
+            let rest = &out[after_key..];
+            let mut j = 0usize;
+            while j < rest.len() && matches!(rest.as_bytes()[j], b'"' | b'\'' | b' ' | b'\t') {
+                j += 1;
+            }
+            if j < rest.len() && matches!(rest.as_bytes()[j], b'=' | b':') {
+                let sep = rest.as_bytes()[j] as char;
+                j += 1;
+                while j < rest.len() && matches!(rest.as_bytes()[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let val_start = after_key + j;
+                let quoted = out.as_bytes().get(val_start).copied().filter(|&b| b == b'"' || b == b'\'');
+                let val_end = if let Some(q) = quoted {
+                    out[val_start + 1..]
+                        .find(q as char)
+                        .map(|e| val_start + 1 + e + 1)
+                        .unwrap_or(out.len())
+                } else {
+                    out[val_start..]
+                        .find(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | '}' | ']'))
+                        .map(|e| val_start + e)
+                        .unwrap_or(out.len())
+                };
+                let replacement = if quoted.is_some() { "\"[REDACTED]\"" } else { "[REDACTED]" };
+                let prefix = if sep == '=' && pos == 0 {
+                    format!("{}= ", &out[..after_key + rest[..j].find('=').unwrap_or(0)])
+                } else {
+                    out[..val_start].to_string()
+                };
+                out = format!("{prefix}{replacement}{}", &out[val_end..]);
+                start = prefix.len() + replacement.len();
+            } else {
+                start = after_key;
+            }
+        }
+    }
+    out
+}
+
+fn redact_bearer_tokens(line: &str) -> String {
+    let mut out = line.to_string();
+    let mut start = 0usize;
+    while start < out.len() {
+        let lower = out[start..].to_ascii_lowercase();
+        let Some(rel) = lower.find("bearer") else { break };
+        let pos = start + rel;
+        let after = pos + 6;
+        if after < out.len() && matches!(out.as_bytes()[after], b' ' | b'\t') {
+            let mut j = after;
+            while j < out.len() && matches!(out.as_bytes()[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let end = out[j..]
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
+                .map(|e| j + e)
+                .unwrap_or(out.len());
+            if end > j {
+                out.replace_range(j..end, "[REDACTED]");
+                start = j + "[REDACTED]".len();
+                continue;
+            }
+        }
+        start = after;
+    }
+    out
 }
 
 fn redact_windows_users(line: &str) -> String {
@@ -274,9 +351,16 @@ fn redact_windows_users(line: &str) -> String {
     let mut rest = line;
     loop {
         let lower = rest.to_ascii_lowercase();
-        let Some(idx) = lower.find(r"\users\") else {
-            result.push_str(rest);
-            break;
+        let next_bs = lower.find(r"\users\");
+        let next_fs = lower.find("/users/");
+        let idx = match (next_bs, next_fs) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                result.push_str(rest);
+                break;
+            }
         };
         result.push_str(&rest[..idx + 7]);
         let after = &rest[idx + 7..];
@@ -294,21 +378,80 @@ fn redact_windows_users(line: &str) -> String {
     result
 }
 
+fn is_b64_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=')
+}
+
 fn redact_base64_keys(line: &str) -> String {
-    line.split(' ')
-        .map(|tok| {
-            let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
-            let is_wg_key = clean.len() == 44
-                && clean.ends_with('=')
-                && clean.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
-            if is_wg_key {
-                tok.replace(clean, "[REDACTED_KEY]")
-            } else {
-                tok.to_string()
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_b64_char(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_b64_char(bytes[i]) {
+                i += 1;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            let tok = &line[start..i];
+            if tok.len() == 44 && tok.ends_with('=') {
+                out.push_str("[REDACTED_KEY]");
+            } else {
+                out.push_str(tok);
+            }
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_sids(line: &str) -> String {
+    let mut out = line.to_string();
+    let mut start = 0usize;
+    while start < out.len() {
+        let Some(rel) = out[start..].find("S-1-") else { break };
+        let pos = start + rel;
+        let mut end = pos + 4;
+        while end < out.len() && (out.as_bytes()[end].is_ascii_digit() || out.as_bytes()[end] == b'-') {
+            end += 1;
+        }
+        if end > pos + 6 {
+            out.replace_range(pos..end, "<SID_REDACTED>");
+            start = pos + "<SID_REDACTED>".len();
+        } else {
+            start = end;
+        }
+    }
+    out
+}
+
+fn redact_ipv4_literals(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            if let Ok(ip) = tok.parse::<std::net::Ipv4Addr>()
+                && !ip.is_loopback()
+            {
+                out.push_str("<IP_REDACTED>");
+            } else {
+                out.push_str(tok);
+            }
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 #[cfg(test)]

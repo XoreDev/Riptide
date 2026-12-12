@@ -1,0 +1,133 @@
+name: SplitVPN CI & $0 Signed Release
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege at workflow scope: build/test NEVER gets contents:write.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+      release_version: ${{ steps.version.outputs.version }}
+    env:
+      CARGO_TERM_COLOR: always
+      WINDIVERT_ZIP_SHA256: "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"
+      WINDIVERT_DLL_SHA256: "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2"
+      WINDIVERT_SYS_SHA256: "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"
+
+    steps:
+      - name: Checkout repository (no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag format strictly (semver only)
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$') {
+              throw "Refusing non-semver tag name: $env:GITHUB_REF_NAME"
+            }
+            "version=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "version=0.2.0" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Install Rust stable toolchain (SHA-pinned action)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Run full workspace unit and integration tests (locked)
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries (locked)
+        run: cargo build --workspace --release --locked
+
+      - name: Download and verify pinned WinDivert 2.2.2 archive BEFORE extraction
+        shell: pwsh
+        run: |
+          $zip = "$env:TEMP\WinDivert-2.2.2-A.zip"
+          Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip" -OutFile $zip
+          $hZip = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hZip -ne $env:WINDIVERT_ZIP_SHA256) { throw "WinDivert ZIP SHA-256 mismatch before extract: $hZip" }
+          Expand-Archive -Path $zip -DestinationPath "$env:TEMP\wd" -Force
+          $dll = "$env:TEMP\wd\WinDivert-2.2.2-A\x64\WinDivert.dll"
+          $sys = "$env:TEMP\wd\WinDivert-2.2.2-A\x64\WinDivert64.sys"
+          $hDll = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hSys = (Get-FileHash $sys -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hDll -ne $env:WINDIVERT_DLL_SHA256) { throw "WinDivert.dll SHA-256 mismatch: $hDll" }
+          if ($hSys -ne $env:WINDIVERT_SYS_SHA256) { throw "WinDivert64.sys SHA-256 mismatch: $hSys" }
+          Copy-Item $dll target\release\WinDivert.dll -Force
+          Copy-Item $sys target\release\WinDivert64.sys -Force
+
+      - name: Build unsigned Inno Setup installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\unsigned | Out-Null
+          iscc "/DAppVersion=$env:APP_VERSION" "/Odist\unsigned" packaging\splitvpn.iss
+          Copy-Item target\release\splitvpn-svc.exe dist\unsigned\ -Force
+          Copy-Item target\release\splitvpn-tray.exe dist\unsigned\ -Force
+          Copy-Item target\release\splitvpn-ui.exe dist\unsigned\ -Force
+          Copy-Item THIRD_PARTY_NOTICES.md dist\unsigned\THIRD_PARTY_NOTICES.md -Force
+
+      - name: Upload unsigned build artifact for isolated signing job
+        id: upload-unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: splitvpn-unsigned-x64
+          path: dist/unsigned/
+
+  # Isolated signing job: zero cargo execution, protected GitHub Environment,
+  # SignPath submission + Authenticode verification + post-signing SHA256SUMS.
+  sign-release:
+    needs: build-and-test
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ENABLED == 'true' }}
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+
+    steps:
+      - name: Submit unsigned artifact to SignPath Foundation OSS signing
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: splitvpn
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ needs.build-and-test.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+
+      - name: Verify Authenticode signatures and emit post-signing SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $signedFiles = Get-ChildItem dist\signed\*.exe
+          if (-not $signedFiles) { throw "No signed executables produced by SignPath" }
+          foreach ($f in $signedFiles) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            if ($sig.Status -ne 'Valid') {
+              throw "Invalid Authenticode signature on $($f.Name): $($sig.Status)"
+            }
+          }
+          $signedFiles | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Out-File -FilePath dist\signed\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload verified signed release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: splitvpn-signed-x64
+          path: dist/signed/

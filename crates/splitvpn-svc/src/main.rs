@@ -725,13 +725,23 @@ impl ServiceRuntime {
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::ExportRedactedSupport => {
-                let bundle = serde_json::json!({
-                    "service_version": SERVICE_VERSION,
-                    "state": self.snapshot(),
-                    "receipts": self.engine.as_ref().map(|e| e.receipts()).unwrap_or_default(),
-                });
-                let raw = serde_json::to_string_pretty(&bundle).unwrap_or_default();
-                IpcResponse::SupportBundle { redacted_json: vault::redact_diagnostics(&raw) }
+                let snap = self.snapshot();
+                let recs = self.engine.as_ref().map(|e| e.receipts()).unwrap_or_default();
+                match splitvpn_core::replay::build_redacted_replay(
+                    SERVICE_VERSION,
+                    &snap,
+                    &recs,
+                    &snap.stutter_samples,
+                ) {
+                    Ok(bundle) => {
+                        let json = serde_json::to_string_pretty(&bundle).unwrap_or_default();
+                        IpcResponse::SupportBundle { redacted_json: json }
+                    }
+                    Err(e) => IpcResponse::Error {
+                        code: ErrorCode::Internal,
+                        message: format!("Redacted replay export blocked: {e}"),
+                    },
+                }
             }
             IpcRequest::ShutdownService => {
                 self.stop_flag.store(true, Ordering::SeqCst);

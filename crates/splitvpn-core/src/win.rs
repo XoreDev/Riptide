@@ -232,6 +232,95 @@ pub fn is_reparse_point(path: &Path) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
+/// Fail-closed ancestor walk: returns `Err` if `path` or ANY existing ancestor
+/// directory is an NTFS reparse point / junction or cannot be queried.
+pub fn reject_reparse_ancestors(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        // Skip bare drive roots like `C:\`
+        if anc.parent().is_none() {
+            continue;
+        }
+        let w: Vec<u16> = anc.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) {
+                continue;
+            }
+            bail!("failed to verify attributes for {} ({err})", anc.display());
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!("refusing reparse point / junction in path: {}", anc.display());
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: [u32; 2],
+    last_access_time: [u32; 2],
+    last_write_time: [u32; 2],
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(h: Handle, info: *mut ByHandleFileInformation) -> i32;
+    fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+}
+
+/// Verify an already-open file handle is a regular file, NOT a reparse point,
+/// and has `nNumberOfLinks == 1` (rejecting NTFS hardlinks). Returns its size.
+pub fn verify_single_link_regular_file(file: &std::fs::File) -> Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut info) };
+    if ok == 0 {
+        bail!("GetFileInformationByHandle failed: {}", std::io::Error::last_os_error());
+    }
+    if (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!("refusing reparse point file handle");
+    }
+    if (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        bail!("expected regular file, got directory");
+    }
+    if info.number_of_links != 1 {
+        bail!("refusing hard-linked file (nNumberOfLinks = {})", info.number_of_links);
+    }
+    Ok(((info.file_size_high as u64) << 32) | (info.file_size_low as u64))
+}
+
+/// Atomically replace `dst` with `tmp` using `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
+pub fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    };
+    if ok == 0 {
+        bail!("MoveFileExW failed: {}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Validate a user-supplied executable path before the privileged service
 /// touches the filesystem or WFP. Rejects UNC paths, device/pipe paths,
 /// relative paths, traversal (`..`), non-`.exe` targets, reparse points, and

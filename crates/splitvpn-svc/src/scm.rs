@@ -84,6 +84,9 @@ struct ServiceDescriptionW {
     description: *mut u16,
 }
 
+const ERROR_SERVICE_EXISTS: i32 = 1073;
+const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn StartServiceCtrlDispatcherW(table: *const ServiceTableEntryW) -> i32;
@@ -110,6 +113,20 @@ unsafe extern "system" {
         password: *const u16,
     ) -> *mut c_void;
     fn OpenServiceW(sc: *mut c_void, name: *const u16, access: u32) -> *mut c_void;
+    fn ChangeServiceConfigW(
+        svc: *mut c_void,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path: *const u16,
+        load_order: *const u16,
+        tag_id: *mut u32,
+        deps: *const u16,
+        start_name: *const u16,
+        password: *const u16,
+        display_name: *const u16,
+    ) -> i32;
+    fn StartServiceW(svc: *mut c_void, num_args: u32, args: *const *const u16) -> i32;
     fn QueryServiceStatus(svc: *mut c_void, status: *mut ServiceStatus) -> i32;
     fn ControlService(svc: *mut c_void, control: u32, status: *mut ServiceStatus) -> i32;
     fn DeleteService(svc: *mut c_void) -> i32;
@@ -214,22 +231,27 @@ pub fn run_dispatcher(runner: RunFn) -> Result<()> {
     Ok(())
 }
 
-/// Register `SplitVPNSvc` as `SERVICE_AUTO_START` with 1s / 5s / 30s failure recovery.
+/// Register (or upgrade in-place if already installed) `SplitVPNSvc` as
+/// `SERVICE_AUTO_START` with 1s / 5s / 30s failure recovery, and start it.
 pub fn install_service(exe_path: &Path) -> Result<()> {
     splitvpn_core::win::validate_local_exe_path(exe_path, true)?;
-    let sc = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CREATE_SERVICE) };
+    splitvpn_core::win::reject_reparse_ancestors(exe_path)?;
+    let sc = unsafe {
+        OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
+    };
     if sc.is_null() {
         bail!("OpenSCManagerW failed (run as administrator): {}", std::io::Error::last_os_error());
     }
     let name = wide_z(SERVICE_NAME);
     let display = wide_z(DISPLAY_NAME);
     let bin = wide_z(&format!("\"{}\"", exe_path.display()));
-    let svc = unsafe {
+    let access = SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS | DELETE;
+    let mut svc = unsafe {
         CreateServiceW(
             sc,
             name.as_ptr(),
             display.as_ptr(),
-            SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS | DELETE,
+            access,
             SERVICE_WIN32_OWN_PROCESS,
             SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
@@ -243,8 +265,40 @@ pub fn install_service(exe_path: &Path) -> Result<()> {
     };
     if svc.is_null() {
         let err = std::io::Error::last_os_error();
-        unsafe { CloseServiceHandle(sc) };
-        bail!("CreateServiceW failed: {err}");
+        if err.raw_os_error() == Some(ERROR_SERVICE_EXISTS) {
+            svc = unsafe { OpenServiceW(sc, name.as_ptr(), access) };
+            if svc.is_null() {
+                let oe = std::io::Error::last_os_error();
+                unsafe { CloseServiceHandle(sc) };
+                bail!("OpenServiceW(existing {SERVICE_NAME}) failed: {oe}");
+            }
+            let ok_cfg = unsafe {
+                ChangeServiceConfigW(
+                    svc,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    display.as_ptr(),
+                )
+            };
+            if ok_cfg == 0 {
+                let ce = std::io::Error::last_os_error();
+                unsafe {
+                    CloseServiceHandle(svc);
+                    CloseServiceHandle(sc);
+                }
+                bail!("ChangeServiceConfigW failed during upgrade: {ce}");
+            }
+        } else {
+            unsafe { CloseServiceHandle(sc) };
+            bail!("CreateServiceW failed: {err}");
+        }
     }
 
     let mut desc_w = wide_z("Per-app split-tunnel WireGuard engine for SplitVPN.");
@@ -271,18 +325,23 @@ pub fn install_service(exe_path: &Path) -> Result<()> {
             (&fa as *const ServiceFailureActionsW).cast(),
         )
     };
-    let err = std::io::Error::last_os_error();
+    let cfg_err = std::io::Error::last_os_error();
+    let started = unsafe { StartServiceW(svc, 0, std::ptr::null()) };
+    let start_err = std::io::Error::last_os_error();
     unsafe {
         CloseServiceHandle(svc);
         CloseServiceHandle(sc);
     }
     if ok_desc == 0 || ok_fa == 0 {
-        bail!("ChangeServiceConfig2W failed: {err}");
+        bail!("ChangeServiceConfig2W failed: {cfg_err}");
+    }
+    if started == 0 && start_err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
+        bail!("StartServiceW failed: {start_err}");
     }
     Ok(())
 }
 
-/// Stop (waiting up to 5s for `SERVICE_STOPPED`) and unregister `SplitVPNSvc`.
+/// Stop (requiring `SERVICE_STOPPED` within 5s) and unregister `SplitVPNSvc`.
 pub fn uninstall_service() -> Result<()> {
     let sc = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
     if sc.is_null() {
@@ -305,13 +364,20 @@ pub fn uninstall_service() -> Result<()> {
         wait_hint: 0,
     };
     unsafe {
-        ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stopped = false;
         while Instant::now() < deadline {
             if QueryServiceStatus(svc, &mut st) != 0 && st.current_state == SERVICE_STOPPED {
+                stopped = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if !stopped {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(sc);
+            bail!("SplitVPNSvc did not reach SERVICE_STOPPED within 5s; refusing to leave locked binaries");
         }
         let ok = DeleteService(svc);
         let err = std::io::Error::last_os_error();
