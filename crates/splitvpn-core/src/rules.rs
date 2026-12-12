@@ -20,6 +20,9 @@ pub struct Settings {
     /// Send all DNS (port 53) through the tunnel to the config's DNS server.
     #[serde(default = "yes")]
     pub tunnel_dns: bool,
+    /// Inherit protection for child helper processes spawned by selected launchers (Ticket 8).
+    #[serde(default)]
+    pub protect_child_processes: bool,
 }
 
 fn yes() -> bool {

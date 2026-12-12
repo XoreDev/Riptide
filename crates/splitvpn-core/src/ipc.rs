@@ -88,6 +88,9 @@ pub enum IpcRequest {
     },
     UndoTrial,
     CommitTrial,
+    SetLineagePolicy {
+        enabled: bool,
+    },
     ExportRedactedSupport,
     ShutdownService,
 }
@@ -199,6 +202,7 @@ pub fn authorize_request(
         | IpcRequest::StartTrial { .. }
         | IpcRequest::UndoTrial
         | IpcRequest::CommitTrial
+        | IpcRequest::SetLineagePolicy { .. }
         | IpcRequest::ExportRedactedSupport
         | IpcRequest::SetOverride { .. }
         | IpcRequest::SetApps { .. }

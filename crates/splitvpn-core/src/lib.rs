@@ -2,6 +2,8 @@
 pub mod engine;
 pub mod flows;
 pub mod ipc;
+pub mod lineage;
+pub mod multi_exit;
 pub mod packet;
 pub mod receipts;
 pub mod rehearsal;

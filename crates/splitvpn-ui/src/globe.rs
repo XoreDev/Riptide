@@ -225,6 +225,8 @@ fn wrap_lon(mut lon: f32) -> f32 {
 pub fn coarse_exit_for_endpoint(endpoint: &str) -> Option<GeoPoint> {
     if endpoint.starts_with("185.159.157.") {
         Some(GeoPoint { label: "Amsterdam (NL)".into(), lat_deg: 52.37, lon_deg: 4.90 })
+    } else if endpoint.starts_with("103.107.196.") {
+        Some(GeoPoint { label: "Singapore (SG)".into(), lat_deg: 1.35, lon_deg: 103.82 })
     } else if endpoint.starts_with("188.114.") || endpoint.starts_with("162.159.") {
         Some(GeoPoint { label: "Cloudflare Edge (Anycast)".into(), lat_deg: 50.11, lon_deg: 8.68 })
     } else if endpoint.starts_with("127.") {

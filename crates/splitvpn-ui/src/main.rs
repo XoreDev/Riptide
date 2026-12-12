@@ -24,6 +24,7 @@ fn main() {
                     Some("recovery") => Some(gui::DemoScenario::RecoveryBlocked),
                     Some("unknown") => Some(gui::DemoScenario::UnknownState),
                     Some("rehearse") => Some(gui::DemoScenario::Rehearse),
+                    Some("multiexit") => Some(gui::DemoScenario::MultiExit),
                     _ => Some(gui::DemoScenario::Protected),
                 };
             }

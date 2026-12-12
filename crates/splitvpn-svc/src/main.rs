@@ -484,6 +484,8 @@ impl ServiceRuntime {
             last_error: eng_err.or_else(|| self.last_error.clone()),
             owner_sid: self.owner_sid.clone(),
             active_trial: self.trial.info(now),
+            exits: Vec::new(),
+            protect_child_processes: self.settings.protect_child_processes,
         }
     }
 
@@ -697,6 +699,11 @@ impl ServiceRuntime {
             }
             IpcRequest::CommitTrial => {
                 self.trial.commit();
+                self.save_user_settings();
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetLineagePolicy { enabled } => {
+                self.settings.protect_child_processes = enabled;
                 self.save_user_settings();
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }

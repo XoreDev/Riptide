@@ -15,6 +15,8 @@ use crate::icons::IconCache;
 use crate::theme::{self, Palette, ThemeMode};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
 use splitvpn_core::ipc::{IpcClient, IpcRequest, IpcResponse, MAX_CONFIG_TEXT_BYTES, PIPE_NAME};
+use splitvpn_core::lineage::DEFAULT_EXCLUDED_HELPERS;
+use splitvpn_core::multi_exit::ExitSummary;
 use splitvpn_core::receipts::{DecisionReason, DecisionReceipt, Disposition, RulePreview};
 use splitvpn_core::rehearsal::{
     self, ActiveTrialInfo, ProposedRuleChange, RehearsalReport, RouteOutcome,
@@ -34,6 +36,7 @@ pub enum DemoScenario {
     RecoveryBlocked,
     UnknownState,
     Rehearse,
+    MultiExit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,8 +120,8 @@ impl App {
         let discord = PathBuf::from(r"C:\Users\Owner\AppData\Local\Discord\app-1.0.9267\Discord.exe");
         let opera = PathBuf::from(r"C:\Users\Owner\AppData\Local\Programs\Opera GX\120.0.5543.204\opera.exe");
         let (enforcement, handshake, data_path, endpoint, last_error): (_, _, _, _, Option<String>) = match scenario {
-            DemoScenario::Protected | DemoScenario::Rehearse => (
-                EnforcementState::Capturing { active_apps: vec!["Discord.exe".into()] },
+            DemoScenario::Protected | DemoScenario::Rehearse | DemoScenario::MultiExit => (
+                EnforcementState::Capturing { active_apps: vec!["Discord.exe".into(), "opera.exe".into()] },
                 HandshakeState::Established { age_secs: 14, peer_endpoint: "185.159.157.2:51820".into() },
                 DataPathState::Verified {
                     rtt_ms: Some(29),
@@ -168,6 +171,31 @@ impl App {
             } else {
                 None
             },
+            exits: if scenario == DemoScenario::MultiExit {
+                vec![
+                    ExitSummary {
+                        name: "Amsterdam (NL)".into(),
+                        endpoint: "185.159.157.2:51820".into(),
+                        tunnel_ip: "10.64.1.2".into(),
+                        active_apps: vec!["Discord.exe".into()],
+                        rtt_ms: Some(29),
+                        protected: true,
+                        blocked: false,
+                    },
+                    ExitSummary {
+                        name: "Singapore (SG)".into(),
+                        endpoint: "103.107.196.4:51820".into(),
+                        tunnel_ip: "10.65.2.9".into(),
+                        active_apps: vec!["opera.exe".into()],
+                        rtt_ms: Some(84),
+                        protected: true,
+                        blocked: false,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
+            protect_child_processes: scenario == DemoScenario::MultiExit,
             ..Default::default()
         });
         self.receipts = vec![
@@ -299,6 +327,31 @@ impl App {
     }
 
     fn routes_for_globe(&self, st: &ServiceState) -> Vec<RouteArc> {
+        if !st.exits.is_empty() {
+            return st
+                .exits
+                .iter()
+                .map(|ex| RouteArc {
+                    app_label: if ex.active_apps.is_empty() {
+                        ex.name.clone()
+                    } else {
+                        ex.active_apps.join(", ")
+                    },
+                    origin: Some(self.origin_city.clone()),
+                    exit: globe::coarse_exit_for_endpoint(&ex.endpoint),
+                    status_label: if ex.blocked {
+                        "Blocked".into()
+                    } else if ex.protected {
+                        "Protected".into()
+                    } else {
+                        "Verifying".into()
+                    },
+                    is_protected: ex.protected && !ex.blocked,
+                    is_blocked: ex.blocked,
+                    rtt_ms: ex.rtt_ms,
+                })
+                .collect();
+        }
         match &st.enforcement {
             EnforcementState::Capturing { active_apps } => {
                 let exit = st.endpoint.as_deref().and_then(globe::coarse_exit_for_endpoint);
@@ -868,6 +921,20 @@ impl App {
                     .color(pal.text_secondary),
             );
         }
+        ui.add_space(10.0);
+        ui.label(RichText::new("Process-tree lineage protection").strong().color(pal.text_primary));
+        let mut child_on = st.protect_child_processes;
+        if ui.checkbox(&mut child_on, "Protect child helper processes spawned by selected launchers").changed() {
+            self.send(IpcRequest::SetLineagePolicy { enabled: child_on });
+        }
+        ui.label(
+            RichText::new(format!(
+                "Timestamp-verified parent-child walk (max depth 8). Excluded by default: {}",
+                DEFAULT_EXCLUDED_HELPERS.join(", ")
+            ))
+            .small()
+            .color(pal.text_secondary),
+        );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button(format!("Rehearse removing {}", file_name(&path))).clicked() {

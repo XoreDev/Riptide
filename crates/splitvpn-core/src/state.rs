@@ -5,6 +5,7 @@
 //! v0.1 mismatch where the tray turned green immediately on `Engine::start`
 //! while the window checked handshake age.
 
+use crate::multi_exit::ExitSummary;
 use crate::rehearsal::ActiveTrialInfo;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -96,6 +97,10 @@ pub struct ServiceState {
     pub last_error: Option<String>,
     pub owner_sid: Option<String>,
     pub active_trial: Option<ActiveTrialInfo>,
+    /// Multi-exit named peers currently active (Ticket 8).
+    pub exits: Vec<ExitSummary>,
+    /// Whether child helper processes inherit parent-launcher protection (Ticket 8).
+    pub protect_child_processes: bool,
 }
 
 impl ServiceState {
