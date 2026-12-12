@@ -1,20 +1,19 @@
-//! Friendly Proton-VPN-inspired split-tunnel interface for SplitVPN.
+//! Bespoke Proton-VPN-inspired native Windows desktop interface for SplitVPN.
 //!
-//! Design contract:
-//! - Everyday screen: pick apps on the left, see your connected country & status,
-//!   click Quick Connect / Disconnect, and explore the zoomable offline globe.
-//! - Zero-misclick running-apps picker: auto-refreshes every 1 second, pauses
-//!   reordering/removals while hovered, holds exited processes for 5 seconds
-//!   to stop flicker, and filters Windows system noise.
-//! - Progressive disclosure: power-user diagnostics (Rehearse a Rule, Stutter &
-//!   Voice, Why direct receipts, Route check, Lineage) sit behind the Advanced
-//!   toggle so normal users never face wall-of-settings complexity.
-//! - Resource rule: 0 fps globe at rest; closing the window exits this process
-//!   completely so GPU memory drops to 0 MB.
+//! Architecture:
+//! - Slim 56px vector icon navigation rail (Home, Diagnostics, Settings, Theme).
+//! - Clean 280px apps sidebar: Protected apps with dedicated non-overlapping `x`
+//!   remove button (live rule hot-swap with zero tunnel reconnect) + 1-second
+//!   auto-updating Running apps list (hover-paused, 5s anti-flicker grace).
+//! - Zero-scroll Home stage: Country + Status hero card with bespoke Quick
+//!   Connect / Disconnect CTA, full-height scroll-isolated zoomable globe, and
+//!   a sleek bottom dock with animated toggle switches (persisted Auto-Connect,
+//!   Personal WARP / Custom .conf segmented control, optional System DNS).
 
 use crate::globe::{self, ExitLocation, GeoPoint, GlobeView, RouteArc};
 use crate::icons::IconCache;
 use crate::theme::{self, Palette, ThemeMode};
+use crate::widgets::{self, NavIcon};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
 use splitvpn_core::ipc::{IpcClient, IpcRequest, IpcResponse, MAX_CONFIG_TEXT_BYTES, PIPE_NAME};
 use splitvpn_core::lineage::DEFAULT_EXCLUDED_HELPERS;
@@ -47,12 +46,17 @@ pub enum DemoScenario {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DetailTab {
-    SelectedApp,
+enum NavSection {
+    Home,
+    Diagnostics,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagTab {
     Rehearse,
     Stutter,
     Receipts,
-    Profile,
     RouteCheck,
 }
 
@@ -76,13 +80,6 @@ pub struct RunningApp {
 }
 
 /// Anti-flicker, hover-safe running-apps list.
-///
-/// Updates every 1 second without jumping under the user's cursor:
-/// - While `frozen` (pointer hovered over list), incoming updates queue in
-///   `pending` and apply calmly the moment the pointer leaves.
-/// - Exiting processes remain in place for 5 seconds before removal so short
-///   background helpers never flicker in and out.
-/// - Newly launched apps append cleanly instead of reshuffling rows above.
 #[derive(Default)]
 pub struct StableRunningList {
     items: Vec<RunningApp>,
@@ -143,7 +140,6 @@ impl StableRunningList {
             }
         }
 
-        // Prune items that have been closed longer than EXIT_GRACE_DURATION.
         self.items.retain(|item| {
             item.alive
                 || item
@@ -151,7 +147,6 @@ impl StableRunningList {
                     .is_none_or(|t| now.saturating_duration_since(t) < EXIT_GRACE_DURATION)
         });
 
-        // Append newly started apps in alphabetical order without shifting existing rows.
         let mut newcomers: Vec<(String, String, PathBuf)> = live_map
             .into_iter()
             .filter(|(k, _)| !present_keys.contains(k))
@@ -170,16 +165,16 @@ impl StableRunningList {
     }
 }
 
-/// Filter out Windows OS / background daemon noise so everyday users see
-/// recognizable apps (Discord, browsers, games, media tools).
 fn is_background_noise(key: &str, exe_name: &str) -> bool {
     if key.starts_with(r"c:\windows\") {
         return true;
     }
     let lower = exe_name.to_ascii_lowercase();
+    if lower.contains("crashpad") {
+        return true;
+    }
     const NOISE_PREFIXES: &[&str] = &[
         "splitvpn-",
-        "crashpad",
         "gameinput",
         "defender",
         "securityhealth",
@@ -203,16 +198,14 @@ fn is_background_noise(key: &str, exe_name: &str) -> bool {
         "smartscreen",
         "werfault",
     ];
-    if lower.contains("crashpad") {
-        return true;
-    }
     NOISE_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 pub struct App {
     demo: Option<DemoScenario>,
     theme_mode: ThemeMode,
-    show_advanced: bool,
+    nav: NavSection,
+    diag_tab: DiagTab,
     state: Option<ServiceState>,
     receipts: Vec<DecisionReceipt>,
     service_error: Option<String>,
@@ -227,7 +220,6 @@ pub struct App {
     rule_preview: Option<RulePreview>,
     rehearsal_change: Option<ProposedRuleChange>,
     rehearsal_report: Option<RehearsalReport>,
-    active_tab: DetailTab,
     globe: GlobeView,
     icons: IconCache,
     route_check: Option<RouteCheckResult>,
@@ -239,7 +231,8 @@ impl App {
         let mut app = Self {
             demo,
             theme_mode,
-            show_advanced: false,
+            nav: NavSection::Home,
+            diag_tab: DiagTab::Rehearse,
             state: None,
             receipts: Vec::new(),
             service_error: None,
@@ -254,7 +247,6 @@ impl App {
             rule_preview: None,
             rehearsal_change: None,
             rehearsal_report: None,
-            active_tab: DetailTab::SelectedApp,
             globe: GlobeView::default(),
             icons: IconCache::default(),
             route_check: None,
@@ -300,6 +292,7 @@ impl App {
         };
         self.state = Some(ServiceState {
             override_mode: OverrideMode::ManualAlwaysOn,
+            auto_connect_enabled: true,
             enforcement,
             handshake,
             data_path,
@@ -414,12 +407,12 @@ impl App {
                     ));
                     self.rehearsal_change = Some(change);
                 }
-                self.show_advanced = true;
-                self.active_tab = DetailTab::Rehearse;
+                self.nav = NavSection::Diagnostics;
+                self.diag_tab = DiagTab::Rehearse;
             }
             DemoScenario::Stutter => {
-                self.show_advanced = true;
-                self.active_tab = DetailTab::Stutter;
+                self.nav = NavSection::Diagnostics;
+                self.diag_tab = DiagTab::Stutter;
             }
             _ => {}
         }
@@ -428,6 +421,19 @@ impl App {
 
     fn send(&mut self, req: IpcRequest) {
         if self.demo.is_some() {
+            // Allow interactive local preview of toggles and removals even in demo mode.
+            if let Some(st) = self.state.as_mut() {
+                match req {
+                    IpcRequest::SetApps { apps } => st.apps = apps,
+                    IpcRequest::SetAutoConnect { enabled } => st.auto_connect_enabled = enabled,
+                    IpcRequest::SetOverride { mode } => st.override_mode = mode,
+                    IpcRequest::SetConfig { use_own_config, tunnel_dns, .. } => {
+                        st.use_own_config = use_own_config;
+                        st.tunnel_dns = tunnel_dns;
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         match IpcClient::request_once(PIPE_NAME, CLIENT_VERSION, &req) {
@@ -449,7 +455,7 @@ impl App {
                 match std::fs::write(&out, redacted_json) {
                     Ok(()) => {
                         self.support_notice = Some(format!(
-                            "Saved redacted support bundle (zero keys or usernames) to {}",
+                            "Saved redacted support bundle to {}",
                             out.display()
                         ));
                     }
@@ -463,7 +469,7 @@ impl App {
             Err(e) => {
                 self.state = None;
                 self.service_error = Some(format!(
-                    "SplitVPN background service is not running ({e}). Start splitvpn-svc as administrator or install the Windows service."
+                    "SplitVPN service is not running ({e}). Start splitvpn-svc as administrator or install the service."
                 ));
             }
         }
@@ -475,7 +481,7 @@ impl App {
             return;
         }
         self.send(IpcRequest::GetState);
-        if self.state.is_some() && self.show_advanced && self.active_tab == DetailTab::Receipts {
+        if self.state.is_some() && self.nav == NavSection::Diagnostics && self.diag_tab == DiagTab::Receipts {
             self.send(IpcRequest::GetReceipts);
         }
     }
@@ -515,20 +521,8 @@ impl App {
                 .exits
                 .iter()
                 .map(|ex| RouteArc {
-                    app_label: if ex.active_apps.is_empty() {
-                        ex.name.clone()
-                    } else {
-                        ex.active_apps.join(", ")
-                    },
                     origin: Some(self.origin_city.clone()),
                     exit: globe::coarse_exit_for_endpoint(&ex.endpoint),
-                    status_label: if ex.blocked {
-                        "Blocked".into()
-                    } else if ex.protected {
-                        "Protected".into()
-                    } else {
-                        "Connecting".into()
-                    },
                     is_protected: ex.protected && !ex.blocked,
                     is_blocked: ex.blocked,
                     rtt_ms: ex.rtt_ms,
@@ -536,23 +530,16 @@ impl App {
                 .collect();
         }
         match &st.enforcement {
-            EnforcementState::Capturing { active_apps } => {
+            EnforcementState::Capturing { .. } => {
                 let loc = self.active_location(st);
                 let rtt_ms = match &st.data_path {
                     DataPathState::Verified { rtt_ms, .. } => *rtt_ms,
                     _ => None,
                 };
                 let visual = st.tray_visual();
-                let label = if active_apps.is_empty() {
-                    "Selected apps".into()
-                } else {
-                    active_apps.join(", ")
-                };
                 vec![RouteArc {
-                    app_label: label,
                     origin: Some(self.origin_city.clone()),
                     exit: loc.to_geo_point(),
-                    status_label: status_word(visual).into(),
                     is_protected: visual == TrayVisualState::Protected,
                     is_blocked: visual == TrayVisualState::Blocked,
                     rtt_ms,
@@ -564,8 +551,8 @@ impl App {
 
     fn start_rehearsal(&mut self, change: ProposedRuleChange) {
         self.rehearsal_change = Some(change.clone());
-        self.show_advanced = true;
-        self.active_tab = DetailTab::Rehearse;
+        self.nav = NavSection::Diagnostics;
+        self.diag_tab = DiagTab::Rehearse;
         if self.demo.is_some() {
             if let Some(st) = &self.state {
                 let samples = rehearsal::build_local_samples(&st.apps, &change, &self.receipts);
@@ -617,7 +604,7 @@ impl App {
 fn status_word(v: TrayVisualState) -> &'static str {
     match v {
         TrayVisualState::Protected => "Protected",
-        TrayVisualState::Armed => "Ready (auto)",
+        TrayVisualState::Armed => "Ready (auto-connect)",
         TrayVisualState::Connecting => "Connecting",
         TrayVisualState::Blocked => "Reconnecting",
         TrayVisualState::Degraded => "Needs attention",
@@ -635,35 +622,6 @@ fn status_color(v: TrayVisualState, pal: Palette) -> egui::Color32 {
     }
 }
 
-fn draw_status_glyph(ui: &mut egui::Ui, v: TrayVisualState, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-    let c = rect.center();
-    let p = ui.painter();
-    match v {
-        TrayVisualState::Protected => {
-            p.circle_filled(c, 5.0, color);
-        }
-        TrayVisualState::Armed => {
-            p.circle_stroke(c, 4.5, Stroke::new(1.8, color));
-        }
-        TrayVisualState::Blocked | TrayVisualState::Degraded => {
-            let pts = vec![
-                egui::pos2(c.x, c.y - 5.5),
-                egui::pos2(c.x + 5.5, c.y),
-                egui::pos2(c.x, c.y + 5.5),
-                egui::pos2(c.x - 5.5, c.y),
-            ];
-            p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
-        TrayVisualState::Connecting => {
-            p.rect_filled(egui::Rect::from_center_size(c, Vec2::splat(9.0)), 2.0, color);
-        }
-        TrayVisualState::Off => {
-            p.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], Stroke::new(2.0, color));
-        }
-    }
-}
-
 fn draw_app_icon(ui: &mut egui::Ui, icons: &mut IconCache, path: &Path, pal: Palette) {
     if let Some(tex) = icons.get(ui.ctx(), path) {
         ui.image((tex.id(), Vec2::splat(20.0)));
@@ -671,7 +629,6 @@ fn draw_app_icon(ui: &mut egui::Ui, icons: &mut IconCache, path: &Path, pal: Pal
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(5), pal.elevated);
-        p.rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
         let initial = file_name(path).chars().next().unwrap_or('A').to_ascii_uppercase().to_string();
         p.text(rect.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(11.0), pal.text_primary);
     }
@@ -690,17 +647,6 @@ fn human(b: u64) -> String {
     }
 }
 
-fn pill_button(ui: &mut egui::Ui, selected: bool, label: &str, pal: Palette) -> egui::Response {
-    let fg = if selected { pal.accent_fg } else { pal.text_primary };
-    let fill = if selected { pal.accent } else { pal.surface };
-    let border = if selected { pal.accent } else { pal.border };
-    let btn = egui::Button::new(RichText::new(label).color(fg).strong())
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(8));
-    ui.add(btn)
-}
-
 fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -713,7 +659,7 @@ impl eframe::App for App {
         theme::apply_theme(&ctx, self.theme_mode);
         let pal = theme::palette(self.theme_mode);
 
-        // Live mode: poll service every 2s and refresh running apps every 1s (0 fps in demo).
+        // Live polling: service every 2s, running apps every 1s (0 fps in demo).
         if self.demo.is_none() {
             if self.last_poll.elapsed() >= Duration::from_secs(2) {
                 self.poll_service();
@@ -733,7 +679,7 @@ impl eframe::App for App {
 
         let focus_search = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
 
-        // Drag-and-drop .exe onto window adds app rule cleanly.
+        // Drag-and-drop .exe onto window adds app rule cleanly (hot-swaps with zero reconnect).
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -758,660 +704,737 @@ impl eframe::App for App {
             }
         }
 
-        // ---------------- Top Header Bar
-        egui::Panel::top("top_bar")
-            .frame(egui::Frame::new().fill(pal.surface).inner_margin(egui::Margin::symmetric(16, 10)).stroke(Stroke::new(1.0, pal.border)))
-            .show(ui, |ui| {
-                let wide = ui.available_width() >= 660.0;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("SplitVPN").size(17.0).strong().color(pal.text_primary));
-                    if wide && self.demo.is_some() {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Preview mode").small().color(pal.warning));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(format!("Theme: {}", self.theme_mode.label())).clicked() {
-                            self.theme_mode = self.theme_mode.next();
-                        }
-                        if pill_button(ui, self.show_advanced, "Advanced", pal).clicked() {
-                            self.show_advanced = !self.show_advanced;
-                            if self.show_advanced && self.active_tab == DetailTab::Receipts {
-                                self.send(IpcRequest::GetReceipts);
-                            }
-                        }
-                        if let Some(st) = &self.state {
-                            let v = st.tray_visual();
-                            let c = status_color(v, pal);
-                            ui.label(RichText::new(status_word(v)).strong().color(c));
-                            draw_status_glyph(ui, v, c);
-                        }
-                    });
-                });
-                if !wide && self.demo.is_some() {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Preview mode").small().color(pal.warning));
-                }
-            });
-
-        // ---------------- Left Sidebar: Protected Apps + Stable Auto-Updating Running Apps
-        let rail_width = (ui.available_width() * 0.34).clamp(180.0, 290.0);
-        egui::Panel::left("apps_rail")
-            .exact_size(rail_width)
+        // ---------------- 1. Slim 56px Proton-Style Icon Navigation Rail
+        egui::Panel::left("proton_nav_rail")
+            .exact_size(56.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(pal.rail).inner_margin(egui::Margin::same(12)).stroke(Stroke::new(1.0, pal.border)))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.nav_rail)
+                    .inner_margin(egui::Margin::symmetric(7, 14))
+                    .stroke(Stroke::new(1.0, pal.hairline)),
+            )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Protected apps").strong().color(pal.text_primary));
-                    if let Some(st) = &self.state {
-                        ui.label(RichText::new(format!("({})", st.apps.len())).small().color(pal.text_secondary));
+                ui.vertical_centered(|ui| {
+                    // Clean SplitVPN geometric shield brand badge.
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    let mark_col = self
+                        .state
+                        .as_ref()
+                        .map(|s| if s.tray_visual() == TrayVisualState::Protected { pal.protected } else { pal.accent })
+                        .unwrap_or(pal.accent);
+                    p.rect_filled(mark, CornerRadius::same(10), mark_col);
+                    let glyph_col = if mark_col == pal.protected { pal.protected_fg } else { pal.accent_fg };
+                    widgets::draw_nav_icon(p, mark.center(), NavIcon::Shield, glyph_col);
+
+                    ui.add_space(18.0);
+                    if widgets::nav_rail_button(ui, NavIcon::Shield, "Home & Map", self.nav == NavSection::Home, pal).clicked() {
+                        self.nav = NavSection::Home;
+                    }
+                    ui.add_space(6.0);
+                    if widgets::nav_rail_button(
+                        ui,
+                        NavIcon::Activity,
+                        "Diagnostics (Rehearse, Stutter, Receipts)",
+                        self.nav == NavSection::Diagnostics,
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        self.nav = NavSection::Diagnostics;
+                        if self.diag_tab == DiagTab::Receipts {
+                            self.send(IpcRequest::GetReceipts);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if widgets::nav_rail_button(
+                        ui,
+                        NavIcon::Sliders,
+                        "Settings (Profile, Lineage, Voice)",
+                        self.nav == NavSection::Settings,
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        self.nav = NavSection::Settings;
+                    }
+
+                    // Anchor theme button cleanly at bottom of the rail.
+                    let rem = (ui.available_height() - 46.0).max(12.0);
+                    ui.add_space(rem);
+                    if widgets::nav_rail_button(
+                        ui,
+                        NavIcon::Theme,
+                        &format!("Switch theme (current: {})", self.theme_mode.label()),
+                        false,
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        self.theme_mode = self.theme_mode.next();
                     }
                 });
-                ui.add_space(6.0);
-                let search_id = ui.make_persistent_id("app_search_box");
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .id(search_id)
-                        .hint_text("Search apps (Ctrl+F)")
-                        .desired_width(f32::INFINITY),
-                );
-                if focus_search {
-                    resp.request_focus();
-                }
-                ui.add_space(8.0);
-
-                let Some(st) = self.state.clone() else {
-                    ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
-                    return;
-                };
-
-                let mut apps = st.apps.clone();
-                let mut apps_changed = false;
-                let active_names: HashSet<String> = match &st.enforcement {
-                    EnforcementState::Capturing { active_apps } => {
-                        active_apps.iter().map(|s| s.to_lowercase()).collect()
-                    }
-                    _ => HashSet::new(),
-                };
-
-                if apps.is_empty() {
-                    egui::Frame::new()
-                        .fill(pal.surface)
-                        .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Pick any app below to route it through SplitVPN. Everything else stays direct.")
-                                    .small()
-                                    .color(pal.text_secondary),
-                            );
-                        });
-                } else {
-                    let mut remove_idx: Option<usize> = None;
-                    egui::ScrollArea::vertical().id_salt("protected_list").max_height(200.0).show(ui, |ui| {
-                        for (idx, path) in apps.iter().enumerate() {
-                            let name = file_name(path);
-                            if !self.filter.is_empty()
-                                && !name.to_lowercase().contains(&self.filter.to_lowercase())
-                            {
-                                continue;
-                            }
-                            let selected = self.selected_app_idx == Some(idx);
-                            let is_running = active_names.contains(&name.to_lowercase());
-                            let frame = egui::Frame::new()
-                                .fill(if selected { pal.elevated } else { pal.surface })
-                                .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { pal.accent_text } else { pal.border }))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(8, 6));
-                            let row = frame.show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    draw_app_icon(ui, &mut self.icons, path, pal);
-                                    let btn_w = 26.0;
-                                    let col_w = (ui.available_width() - btn_w - 6.0).max(52.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(col_w, 30.0),
-                                        egui::Layout::top_down(egui::Align::LEFT),
-                                        |ui| {
-                                            ui.add(egui::Label::new(RichText::new(&name).strong().color(pal.text_primary)).truncate());
-                                            let state_txt = if is_running { "Running" } else { "Ready" };
-                                            let state_col = if is_running { pal.protected } else { pal.text_secondary };
-                                            ui.label(RichText::new(state_txt).small().color(state_col));
-                                        },
-                                    );
-                                    if ui
-                                        .add(egui::Button::new(RichText::new("x").small().color(pal.text_secondary)).min_size(Vec2::new(22.0, 22.0)))
-                                        .on_hover_text(format!("Remove {name}"))
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                            });
-                            if row.response.interact(egui::Sense::click()).clicked() {
-                                self.selected_app_idx = Some(idx);
-                                if self.demo.is_none() {
-                                    self.send(IpcRequest::PreviewRule { path: path.clone() });
-                                }
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-                    if let Some(rm) = remove_idx {
-                        apps.remove(rm);
-                        apps_changed = true;
-                        self.selected_app_idx = if apps.is_empty() { None } else { Some(0) };
-                    }
-                }
-
-                ui.add_space(6.0);
-                if ui.button("Browse for an .exe...").clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()
-                {
-                    let key = rules::normalize(&p);
-                    if !apps.iter().any(|x| rules::normalize(x) == key) {
-                        apps.push(p);
-                        apps_changed = true;
-                    }
-                }
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Running apps").strong().color(pal.text_primary));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let hint = if self.running_list_hovered {
-                            "Paused while pointing"
-                        } else {
-                            "Live (1s)"
-                        };
-                        ui.label(RichText::new(hint).small().color(pal.text_secondary));
-                    });
-                });
-                ui.add_space(4.0);
-
-                let f = self.filter.to_lowercase();
-                let chosen: HashSet<String> = apps.iter().map(|p| rules::normalize(p)).collect();
-                let scroll_out = egui::ScrollArea::vertical().id_salt("running_picker").show(ui, |ui| {
-                    let mut visible_count = 0usize;
-                    for r in self.running.items() {
-                        if chosen.contains(&r.key) {
-                            continue;
-                        }
-                        if !f.is_empty() && !r.name.to_lowercase().contains(&f) {
-                            continue;
-                        }
-                        visible_count += 1;
-                        ui.horizontal(|ui| {
-                            draw_app_icon(ui, &mut self.icons, &r.path, pal);
-                            let add_w = 46.0;
-                            let name_w = (ui.available_width() - add_w - 8.0).max(48.0);
-                            let name_col = if r.alive { pal.text_primary } else { pal.text_secondary };
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(name_w, 20.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_min_width(name_w);
-                                    ui.set_max_width(name_w);
-                                    ui.add(egui::Label::new(RichText::new(&r.name).color(name_col)).truncate())
-                                        .on_hover_text(r.path.display().to_string());
-                                },
-                            );
-                            if ui.add(egui::Button::new("Add").small()).clicked() {
-                                apps.push(r.path.clone());
-                                apps_changed = true;
-                            }
-                        });
-                    }
-                    if visible_count == 0 {
-                        ui.label(RichText::new("No matching apps running right now.").small().color(pal.text_secondary));
-                    }
-                });
-                // Freeze list order whenever the pointer hovers anywhere over the running-apps scroll viewport!
-                self.running_list_hovered = ui.rect_contains_pointer(scroll_out.inner_rect);
-
-                if apps_changed {
-                    self.quick_hint = None;
-                    self.send(IpcRequest::SetApps { apps });
-                }
             });
 
-        // ---------------- Main Stage: Proton-Inspired Click & Connect + Zoomable Globe
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.canvas).inner_margin(egui::Margin::same(16)))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(err) = self.service_error.clone() {
-                        egui::Frame::new()
-                            .fill(pal.surface)
-                            .stroke(Stroke::new(1.5, pal.blocked))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(&err).color(pal.blocked));
-                                if ui.button("Retry connection to service").clicked() {
-                                    self.poll_service();
-                                }
-                            });
-                        ui.add_space(10.0);
-                    }
-                    if let Some(msg) = &self.support_notice {
-                        ui.label(RichText::new(msg).color(pal.protected));
-                        ui.add_space(6.0);
-                    }
+        // ---------------- 2. Clean Apps Sidebar (280px on Home)
+        if self.nav == NavSection::Home {
+            let rail_width = (ui.available_width() * 0.33).clamp(220.0, 286.0);
+            egui::Panel::left("apps_sidebar")
+                .exact_size(rail_width)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.rail)
+                        .inner_margin(egui::Margin::symmetric(14, 14))
+                        .stroke(Stroke::new(1.0, pal.hairline)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Protected apps").size(14.0).strong().color(pal.text_primary));
+                        if let Some(st) = &self.state {
+                            ui.label(RichText::new(format!("{}", st.apps.len())).small().color(pal.text_secondary));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    widgets::search_input(ui, &mut self.filter, focus_search, pal);
+                    ui.add_space(10.0);
 
                     let Some(st) = self.state.clone() else {
+                        ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
                         return;
                     };
 
-                    // Active timed rule trial banner with 1-click Undo / Keep.
-                    if let Some(trial) = &st.active_trial {
+                    let mut apps = st.apps.clone();
+                    let mut apps_changed = false;
+                    let active_names: HashSet<String> = match &st.enforcement {
+                        EnforcementState::Capturing { active_apps } => {
+                            active_apps.iter().map(|s| s.to_lowercase()).collect()
+                        }
+                        _ => HashSet::new(),
+                    };
+
+                    if apps.is_empty() {
                         egui::Frame::new()
                             .fill(pal.surface)
-                            .stroke(Stroke::new(1.5, pal.warning))
+                            .stroke(Stroke::new(1.0, pal.hairline))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Rule trial active ({}s left): {}",
-                                            trial.remaining_secs, trial.summary
-                                        ))
-                                        .strong()
-                                        .color(pal.warning),
-                                    );
-                                    if ui.button("Undo now").clicked() {
-                                        self.send(IpcRequest::UndoTrial);
-                                    }
-                                    if ui.button("Keep permanently").clicked() {
-                                        self.send(IpcRequest::CommitTrial);
-                                    }
-                                });
+                                ui.label(
+                                    RichText::new("Add an app below to protect it. Unselected apps always stay on your normal connection.")
+                                        .small()
+                                        .color(pal.text_secondary),
+                                );
                             });
-                        ui.add_space(10.0);
-                    }
-
-                    // -------- Hero Click & Connect Card (Country + Status + Primary Button)
-                    let v = st.tray_visual();
-                    let vc = status_color(v, pal);
-                    let loc = self.active_location(&st);
-                    let is_active_tunnel = matches!(
-                        v,
-                        TrayVisualState::Protected | TrayVisualState::Connecting | TrayVisualState::Blocked
-                    );
-                    let card_border = if v == TrayVisualState::Protected {
-                        pal.protected
-                    } else if v == TrayVisualState::Blocked || v == TrayVisualState::Degraded {
-                        pal.blocked
                     } else {
-                        pal.border
-                    };
-
-                    egui::Frame::new()
-                        .fill(pal.surface)
-                        .stroke(Stroke::new(1.2, card_border))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(egui::Margin::same(16))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                // Left: Country badge + clear location + calm subline.
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        // Crisp country-code badge pill.
-                                        let badge_code = if is_active_tunnel {
-                                            loc.country_code.as_str()
-                                        } else if !st.use_own_config {
-                                            "CF"
-                                        } else {
-                                            loc.country_code.as_str()
-                                        };
-                                        egui::Frame::new()
-                                            .fill(if v == TrayVisualState::Protected { pal.protected } else { pal.elevated })
-                                            .stroke(Stroke::new(1.0, card_border))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(egui::Margin::symmetric(8, 3))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(badge_code)
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(if v == TrayVisualState::Protected {
-                                                            pal.protected_fg
+                        let mut remove_idx: Option<usize> = None;
+                        egui::ScrollArea::vertical().id_salt("protected_list").max_height(190.0).show(ui, |ui| {
+                            for (idx, path) in apps.iter().enumerate() {
+                                let name = file_name(path);
+                                if !self.filter.is_empty()
+                                    && !name.to_lowercase().contains(&self.filter.to_lowercase())
+                                {
+                                    continue;
+                                }
+                                let is_running = active_names.contains(&name.to_lowercase());
+                                // Flat, crisp Proton-style row with a dedicated non-overlapping `x` button!
+                                egui::Frame::new()
+                                    .fill(pal.surface)
+                                    .stroke(Stroke::new(1.0, pal.hairline))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            draw_app_icon(ui, &mut self.icons, path, pal);
+                                            let close_w = 28.0;
+                                            let info_w = (ui.available_width() - close_w - 6.0).max(56.0);
+                                            let info_resp = ui
+                                                .allocate_ui_with_layout(
+                                                    Vec2::new(info_w, 30.0),
+                                                    egui::Layout::top_down(egui::Align::LEFT),
+                                                    |ui| {
+                                                        ui.set_min_width(info_w);
+                                                        ui.set_max_width(info_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&name).size(13.0).strong().color(pal.text_primary),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        let (st_txt, st_col) = if is_running && st.tray_visual() == TrayVisualState::Protected {
+                                                            ("Protected", pal.protected)
+                                                        } else if is_running {
+                                                            ("Running", pal.accent_text)
                                                         } else {
-                                                            pal.text_primary
-                                                        }),
-                                                );
-                                            });
-                                        let headline = if let Some(prep) = &st.preparing_status {
-                                            prep.clone()
-                                        } else if is_active_tunnel {
-                                            loc.display_title()
-                                        } else if v == TrayVisualState::Armed {
-                                            format!("Ready: {}", if st.use_own_config { loc.display_title() } else { "Cloudflare WARP (Nearest Edge)".into() })
-                                        } else {
-                                            "Not connected".into()
-                                        };
-                                        ui.label(RichText::new(headline).size(18.0).strong().color(pal.text_primary));
-                                    });
-
-                                    ui.add_space(4.0);
-                                    let rtt_part = match &st.data_path {
-                                        DataPathState::Verified { rtt_ms: Some(ms), .. } => format!("  |  {ms} ms"),
-                                        _ => String::new(),
-                                    };
-                                    let subline = if is_active_tunnel {
-                                        format!(
-                                            "{}{}  |  Down {}  |  Up {}  |  {} app(s)",
-                                            status_word(v),
-                                            rtt_part,
-                                            human(st.rx_bytes),
-                                            human(st.tx_bytes),
-                                            st.apps.len()
-                                        )
-                                    } else if v == TrayVisualState::Armed {
-                                        format!("Auto-connect armed for {} app(s). Launches as soon as they open.", st.apps.len())
-                                    } else if st.apps.is_empty() {
-                                        "Pick at least one app on the left, then click Quick Connect.".into()
-                                    } else {
-                                        format!("{} app(s) ready. Click Quick Connect to protect them.", st.apps.len())
-                                    };
-                                    ui.label(RichText::new(subline).small().color(if is_active_tunnel { vc } else { pal.text_secondary }));
-                                });
-
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if is_active_tunnel {
-                                        let btn = egui::Button::new(
-                                            RichText::new("Disconnect").size(14.5).strong().color(pal.text_primary),
-                                        )
-                                        .fill(pal.elevated)
-                                        .stroke(Stroke::new(1.5, pal.blocked))
-                                        .corner_radius(CornerRadius::same(10))
-                                        .min_size(Vec2::new(136.0, 40.0));
-                                        if ui.add(btn).clicked() {
-                                            self.quick_hint = None;
-                                            self.send(IpcRequest::SetOverride { mode: OverrideMode::ExplicitlyOff });
-                                        }
-                                    } else {
-                                        let btn = egui::Button::new(
-                                            RichText::new("Quick Connect").size(14.5).strong().color(pal.protected_fg),
-                                        )
-                                        .fill(pal.protected)
-                                        .stroke(Stroke::new(1.0, pal.protected))
-                                        .corner_radius(CornerRadius::same(10))
-                                        .min_size(Vec2::new(144.0, 40.0));
-                                        if ui.add(btn).clicked() {
-                                            if st.apps.is_empty() {
-                                                self.quick_hint = Some("Add at least one app from the left panel first (for example Discord or your browser).".into());
-                                            } else {
-                                                self.quick_hint = None;
-                                                self.send(IpcRequest::SetOverride { mode: OverrideMode::ManualAlwaysOn });
+                                                            ("Ready", pal.text_secondary)
+                                                        };
+                                                        ui.label(RichText::new(st_txt).small().color(st_col));
+                                                    },
+                                                )
+                                                .response;
+                                            if info_resp.interact(egui::Sense::click()).clicked() {
+                                                self.selected_app_idx = Some(idx);
                                             }
-                                        }
-                                    }
-                                });
-                            });
-
-                            if let Some(hint) = &self.quick_hint {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(hint).small().color(pal.warning));
-                            }
-                            if let Some(err) = &st.last_error {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(err).small().color(pal.blocked));
-                            }
-
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let mut auto_on = st.override_mode == OverrideMode::AutoConnect;
-                                if ui
-                                    .checkbox(&mut auto_on, "Auto-connect automatically when protected apps open")
-                                    .changed()
-                                {
-                                    let next = if auto_on {
-                                        OverrideMode::AutoConnect
-                                    } else if is_active_tunnel {
-                                        OverrideMode::ManualAlwaysOn
-                                    } else {
-                                        OverrideMode::ExplicitlyOff
-                                    };
-                                    self.send(IpcRequest::SetOverride { mode: next });
-                                }
-                                if is_active_tunnel {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.button("Reconnect").clicked() {
-                                            self.send(IpcRequest::ReconnectNow);
-                                        }
-                                    });
-                                }
-                            });
-                        });
-
-                    ui.add_space(12.0);
-
-                    // -------- Zoomable Offline Connection Globe
-                    let routes = self.routes_for_globe(&st);
-                    let globe_h = if self.show_advanced { 215.0 } else { 275.0 };
-                    if self.globe.show(ui, pal, &routes, globe_h).is_some() {
-                        self.show_advanced = true;
-                        self.active_tab = DetailTab::Stutter;
-                    }
-
-                    // Compact route readout below globe (keyboard-accessible equivalent).
-                    if !routes.is_empty() {
-                        ui.add_space(6.0);
-                        for r in &routes {
-                            let exit_lbl = r
-                                .exit
-                                .as_ref()
-                                .map(|g| g.label.as_str())
-                                .unwrap_or("Unknown server location");
-                            let rtt_lbl = r.rtt_ms.map(|m| format!("{m} ms")).unwrap_or_else(|| "Measuring".into());
-                            ui.label(
-                                RichText::new(format!("Route: {}  ->  {}  |  {}  |  {}", r.app_label, exit_lbl, r.status_label, rtt_lbl))
-                                    .small()
-                                    .color(pal.text_secondary),
-                            );
-                        }
-                    }
-
-                    ui.add_space(12.0);
-
-                    // -------- Simple Everyday Connection Settings Card (Zero friction!)
-                    egui::Frame::new()
-                        .fill(pal.surface)
-                        .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Tunnel:").strong().color(pal.text_primary));
-                                if pill_button(ui, !st.use_own_config, "Personal Cloudflare WARP (Free)", pal).clicked()
-                                    && st.use_own_config
-                                {
-                                    self.send(IpcRequest::SetConfig {
-                                        use_own_config: false,
-                                        config_name: st.config_name.clone(),
-                                        config_text: None,
-                                        tunnel_dns: st.tunnel_dns,
-                                        warp_tos_accepted: true,
-                                    });
-                                }
-                                let own_label = match &st.config_name {
-                                    Some(n) if st.use_own_config => format!("Custom: {n}"),
-                                    _ => "Custom WireGuard .conf".into(),
-                                };
-                                if pill_button(ui, st.use_own_config, &own_label, pal).clicked() {
-                                    if st.config_name.is_some() {
-                                        self.send(IpcRequest::SetConfig {
-                                            use_own_config: true,
-                                            config_name: st.config_name.clone(),
-                                            config_text: None,
-                                            tunnel_dns: st.tunnel_dns,
-                                            warp_tos_accepted: true,
+                                            // Dedicated click rect ONLY for `x` (100% reliable removal).
+                                            if widgets::icon_close_button(ui, &format!("Remove {name}"), pal).clicked() {
+                                                remove_idx = Some(idx);
+                                            }
                                         });
-                                    } else {
-                                        self.import_conf_dialog(&st);
-                                    }
-                                }
-                                if ui.button("Import .conf...").clicked() {
-                                    self.import_conf_dialog(&st);
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let mut dns = st.tunnel_dns;
-                                if ui
-                                    .checkbox(&mut dns, "Send System DNS through tunnel (optional)")
-                                    .changed()
-                                {
-                                    self.send(IpcRequest::SetConfig {
-                                        use_own_config: st.use_own_config,
-                                        config_name: st.config_name.clone(),
-                                        config_text: None,
-                                        tunnel_dns: dns,
-                                        warp_tos_accepted: true,
                                     });
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let adv_lbl = if self.show_advanced { "Hide advanced tools" } else { "Advanced tools..." };
-                                    if ui.button(adv_lbl).clicked() {
-                                        self.show_advanced = !self.show_advanced;
-                                    }
-                                });
-                            });
-                        });
-
-                    // -------- Progressive Disclosure: Power-User Advanced Tools
-                    if self.show_advanced {
-                        ui.add_space(12.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (tab, label) in [
-                                (DetailTab::SelectedApp, "App rule"),
-                                (DetailTab::Rehearse, "Rehearse rule"),
-                                (DetailTab::Stutter, "Stutter & voice"),
-                                (DetailTab::Receipts, "Why direct?"),
-                                (DetailTab::Profile, "Profile details"),
-                                (DetailTab::RouteCheck, "Check my routes"),
-                            ] {
-                                if pill_button(ui, self.active_tab == tab, label, pal).clicked() {
-                                    self.active_tab = tab;
-                                    if tab == DetailTab::Receipts {
-                                        self.send(IpcRequest::GetReceipts);
-                                    }
-                                }
+                                ui.add_space(5.0);
                             }
                         });
-                        ui.separator();
-                        ui.add_space(8.0);
-
-                        match self.active_tab {
-                            DetailTab::SelectedApp => self.show_selected_app_tab(ui, &st, pal),
-                            DetailTab::Rehearse => self.show_rehearse_tab(ui, &st, pal),
-                            DetailTab::Stutter => self.show_stutter_tab(ui, &st, pal),
-                            DetailTab::Receipts => self.show_receipts_tab(ui, pal),
-                            DetailTab::Profile => self.show_profile_tab(ui, &st, pal),
-                            DetailTab::RouteCheck => self.show_route_check_tab(ui, pal),
+                        if let Some(rm) = remove_idx {
+                            apps.remove(rm);
+                            apps_changed = true;
+                            self.selected_app_idx = if apps.is_empty() { None } else { Some(0) };
                         }
+                    }
+
+                    ui.add_space(6.0);
+                    if widgets::secondary_button(ui, "Browse for an .exe...", pal).clicked()
+                        && let Some(p) = rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()
+                    {
+                        let key = rules::normalize(&p);
+                        if !apps.iter().any(|x| rules::normalize(x) == key) {
+                            apps.push(p);
+                            apps_changed = true;
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Running apps").size(13.5).strong().color(pal.text_primary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let hint = if self.running_list_hovered {
+                                "Paused"
+                            } else {
+                                "Live"
+                            };
+                            ui.label(RichText::new(hint).small().color(pal.text_secondary));
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    let f = self.filter.to_lowercase();
+                    let chosen: HashSet<String> = apps.iter().map(|p| rules::normalize(p)).collect();
+                    let scroll_out = egui::ScrollArea::vertical().id_salt("running_picker").show(ui, |ui| {
+                        let mut visible_count = 0usize;
+                        for r in self.running.items() {
+                            if chosen.contains(&r.key) {
+                                continue;
+                            }
+                            if !f.is_empty() && !r.name.to_lowercase().contains(&f) {
+                                continue;
+                            }
+                            visible_count += 1;
+                            ui.horizontal(|ui| {
+                                draw_app_icon(ui, &mut self.icons, &r.path, pal);
+                                let add_w = 56.0;
+                                let name_w = (ui.available_width() - add_w - 8.0).max(52.0);
+                                let name_col = if r.alive { pal.text_primary } else { pal.text_secondary };
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(name_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(name_w);
+                                        ui.set_max_width(name_w);
+                                        ui.add(egui::Label::new(RichText::new(&r.name).size(12.5).color(name_col)).truncate())
+                                            .on_hover_text(r.path.display().to_string());
+                                    },
+                                );
+                                if widgets::add_chip_button(ui, pal).clicked() {
+                                    apps.push(r.path.clone());
+                                    apps_changed = true;
+                                }
+                            });
+                            ui.add_space(3.0);
+                        }
+                        if visible_count == 0 {
+                            ui.label(RichText::new("No matching apps running.").small().color(pal.text_secondary));
+                        }
+                    });
+                    self.running_list_hovered = ui.rect_contains_pointer(scroll_out.inner_rect);
+
+                    if apps_changed {
+                        self.quick_hint = None;
+                        self.send(IpcRequest::SetApps { apps });
                     }
                 });
+        }
+
+        // ---------------- 3. Main Content Stage
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.canvas).inner_margin(egui::Margin::same(18)))
+            .show(ui, |ui| match self.nav {
+                NavSection::Home => self.show_home_stage(ui, pal),
+                NavSection::Diagnostics => self.show_diagnostics_view(ui, pal),
+                NavSection::Settings => self.show_settings_view(ui, pal),
             });
     }
 }
 
 impl App {
-    fn show_selected_app_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
-        let Some(idx) = self.selected_app_idx.filter(|&i| i < st.apps.len()) else {
-            ui.label(RichText::new("Select a protected app on the left to inspect its rule and voice priority.").color(pal.text_secondary));
+    /// Zero-scroll Proton-inspired Home stage:
+    /// Hero Country + Quick Connect bar -> Full-height zoomable Globe -> Bottom quick-toggle dock.
+    fn show_home_stage(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        if let Some(err) = self.service_error.clone() {
+            egui::Frame::new()
+                .fill(pal.blocked_tint)
+                .stroke(Stroke::new(1.0, pal.blocked))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&err).color(pal.blocked));
+                        if widgets::secondary_button(ui, "Retry", pal).clicked() {
+                            self.poll_service();
+                        }
+                    });
+                });
+            ui.add_space(10.0);
+        }
+
+        let Some(st) = self.state.clone() else {
             return;
         };
-        let path = st.apps[idx].clone();
-        ui.horizontal(|ui| {
-            draw_app_icon(ui, &mut self.icons, &path, pal);
-            ui.label(RichText::new(file_name(&path)).size(15.0).strong().color(pal.text_primary));
-        });
-        ui.label(RichText::new(path.display().to_string()).monospace().small().color(pal.text_secondary));
-        ui.add_space(8.0);
 
-        let norm = rules::normalize(&path);
-        let survives = norm.contains('*');
-        ui.label(RichText::new("Update-resilient match pattern").strong().color(pal.text_primary));
-        ui.label(RichText::new(&norm).monospace().small().color(pal.accent_text));
-        ui.label(
-            RichText::new(if survives {
-                "Version folders are wildcarded so app auto-updates keep working."
-            } else {
-                "Matches this exact executable path."
-            })
-            .small()
-            .color(pal.text_secondary),
+        if let Some(trial) = &st.active_trial {
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.2, pal.warning))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Rule trial active ({}s left): {}",
+                                trial.remaining_secs, trial.summary
+                            ))
+                            .strong()
+                            .color(pal.warning),
+                        );
+                        if widgets::secondary_button(ui, "Undo now", pal).clicked() {
+                            self.send(IpcRequest::UndoTrial);
+                        }
+                        if widgets::secondary_button(ui, "Keep", pal).clicked() {
+                            self.send(IpcRequest::CommitTrial);
+                        }
+                    });
+                });
+            ui.add_space(10.0);
+        }
+
+        // ---- Hero Connection Bar (Country Badge + Status + Bespoke Proton CTA)
+        let v = st.tray_visual();
+        let vc = status_color(v, pal);
+        let loc = self.active_location(&st);
+        let is_active_tunnel = matches!(
+            v,
+            TrayVisualState::Protected | TrayVisualState::Connecting | TrayVisualState::Blocked
         );
-        if let Some(prev) = &self.rule_preview {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("Matched on disk right now: {} executable(s)", prev.matched_executables.len()))
-                    .small()
-                    .color(pal.text_secondary),
-            );
+
+        let hero_wide = ui.available_width() >= 490.0;
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(
+                1.0,
+                if v == TrayVisualState::Protected { pal.protected } else { pal.hairline },
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                let render_cta = |ui: &mut egui::Ui, this: &mut Self| {
+                    if is_active_tunnel {
+                        if widgets::primary_cta_button(ui, "Disconnect", true, pal).clicked() {
+                            this.quick_hint = None;
+                            this.send(IpcRequest::SetOverride { mode: OverrideMode::ExplicitlyOff });
+                        }
+                    } else if widgets::primary_cta_button(ui, "Quick Connect", false, pal).clicked() {
+                        if st.apps.is_empty() {
+                            this.quick_hint = Some("Add at least one app from the left panel first.".into());
+                        } else {
+                            this.quick_hint = None;
+                            this.send(IpcRequest::SetOverride { mode: OverrideMode::ManualAlwaysOn });
+                        }
+                    }
+                };
+                let badge_code = if is_active_tunnel || st.use_own_config {
+                    loc.country_code.as_str()
+                } else {
+                    "CF"
+                };
+                let (badge_bg, badge_fg) = if v == TrayVisualState::Protected {
+                    (pal.protected_tint, pal.protected)
+                } else {
+                    (pal.elevated, pal.text_primary)
+                };
+                let headline = if let Some(prep) = &st.preparing_status {
+                    prep.clone()
+                } else if is_active_tunnel {
+                    loc.display_title()
+                } else if v == TrayVisualState::Armed {
+                    format!(
+                        "Armed · {}",
+                        if st.use_own_config {
+                            loc.display_title()
+                        } else {
+                            "Cloudflare WARP".into()
+                        }
+                    )
+                } else {
+                    "Not connected".into()
+                };
+                let rtt_part = match &st.data_path {
+                    DataPathState::Verified { rtt_ms: Some(ms), .. } => format!("  ·  {ms} ms"),
+                    _ => String::new(),
+                };
+                let subline = if is_active_tunnel {
+                    format!(
+                        "{}{}  ·  Down {}  ·  Up {}  ·  {} app(s)",
+                        status_word(v),
+                        rtt_part,
+                        human(st.rx_bytes),
+                        human(st.tx_bytes),
+                        st.apps.len()
+                    )
+                } else if st.apps.is_empty() {
+                    "Pick an app on the left, then click Quick Connect.".into()
+                } else {
+                    format!("{}  ·  {} app(s) selected", status_word(v), st.apps.len())
+                };
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            egui::Frame::new()
+                                .fill(badge_bg)
+                                .stroke(Stroke::new(1.0, if v == TrayVisualState::Protected { pal.protected } else { pal.hairline }))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(badge_code).monospace().size(12.5).strong().color(badge_fg));
+                                });
+                            ui.label(RichText::new(&headline).size(19.0).strong().color(pal.text_primary));
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&subline).size(12.5).color(if is_active_tunnel { vc } else { pal.text_secondary }));
+                    });
+                    if hero_wide {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            render_cta(ui, self);
+                        });
+                    }
+                });
+                if !hero_wide {
+                    ui.add_space(10.0);
+                    render_cta(ui, self);
+                }
+
+                if let Some(hint) = &self.quick_hint {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(hint).small().color(pal.warning));
+                }
+                if let Some(err) = &st.last_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).small().color(pal.blocked));
+                }
+            });
+
+        ui.add_space(12.0);
+
+        // ---- Full-Height Scroll-Isolated Zoomable Globe (Zero Page Scrollbar!)
+        let dock_wide = ui.available_width() >= 530.0;
+        let dock_reserved_h = if dock_wide { 74.0 } else { 112.0 };
+        let globe_h = (ui.available_height() - dock_reserved_h).max(200.0);
+        let routes = self.routes_for_globe(&st);
+        if self.globe.show(ui, pal, &routes, globe_h).is_some() {
+            self.nav = NavSection::Diagnostics;
+            self.diag_tab = DiagTab::Stutter;
         }
-        ui.add_space(8.0);
-        let mut child_on = st.protect_child_processes;
-        if ui.checkbox(&mut child_on, "Protect child helper processes spawned by selected launchers").changed() {
-            self.send(IpcRequest::SetLineagePolicy { enabled: child_on });
-        }
-        ui.label(
-            RichText::new(format!("Excluded by default: {}", DEFAULT_EXCLUDED_HELPERS.join(", ")))
-                .small()
-                .color(pal.text_secondary),
-        );
-        let app_exe = file_name(&path);
-        let mut voice_on = st.voice_priority_apps.iter().any(|v| v.eq_ignore_ascii_case(&app_exe));
-        if ui
-            .checkbox(&mut voice_on, "Prioritize outbound voice packets ahead of bulk uploads")
-            .changed()
-        {
-            self.send(IpcRequest::SetVoicePriority { app_name: app_exe, enabled: voice_on });
-        }
-        ui.add_space(8.0);
-        if ui.button(format!("Rehearse removing {}", file_name(&path))).clicked() {
-            self.start_rehearsal(ProposedRuleChange::RemoveApp { path });
-        }
+
+        ui.add_space(12.0);
+
+        // ---- Sleek Bottom Quick-Control Dock (Persisted Auto-Connect + Tunnel Mode + Optional DNS)
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0, pal.hairline))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut ac = st.auto_connect_enabled;
+                    if widgets::toggle_switch(ui, &mut ac, pal).clicked() {
+                        self.send(IpcRequest::SetAutoConnect { enabled: ac });
+                    }
+                    ui.label(RichText::new("Auto-Connect").size(13.0).color(pal.text_primary))
+                        .on_hover_text("Remembered across disconnects and restarts. Automatically connects when protected apps open.");
+
+                    ui.add_space(12.0);
+
+                    let right_lbl = match &st.config_name {
+                        Some(n) if st.use_own_config => n.as_str(),
+                        _ => "Custom .conf",
+                    };
+                    if let Some(picked_own) = widgets::segmented_two_way(
+                        ui,
+                        "Personal WARP",
+                        right_lbl,
+                        st.use_own_config,
+                        pal,
+                    ) {
+                        if picked_own && st.config_name.is_none() {
+                            self.import_conf_dialog(&st);
+                        } else if picked_own != st.use_own_config {
+                            self.send(IpcRequest::SetConfig {
+                                use_own_config: picked_own,
+                                config_name: st.config_name.clone(),
+                                config_text: None,
+                                tunnel_dns: st.tunnel_dns,
+                                warp_tos_accepted: true,
+                            });
+                        }
+                    }
+
+                    if dock_wide {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("System DNS").size(13.0).color(pal.text_secondary))
+                                .on_hover_text("Optional: send system DNS queries (port 53) through the tunnel.");
+                            let mut dns = st.tunnel_dns;
+                            if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
+                                self.send(IpcRequest::SetConfig {
+                                    use_own_config: st.use_own_config,
+                                    config_name: st.config_name.clone(),
+                                    config_text: None,
+                                    tunnel_dns: dns,
+                                    warp_tos_accepted: true,
+                                });
+                            }
+                        });
+                    } else {
+                        ui.add_space(12.0);
+                        let mut dns = st.tunnel_dns;
+                        if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
+                            self.send(IpcRequest::SetConfig {
+                                use_own_config: st.use_own_config,
+                                config_name: st.config_name.clone(),
+                                config_text: None,
+                                tunnel_dns: dns,
+                                warp_tos_accepted: true,
+                            });
+                        }
+                        ui.label(RichText::new("System DNS").size(13.0).color(pal.text_secondary))
+                            .on_hover_text("Optional: send system DNS queries (port 53) through the tunnel.");
+                    }
+                });
+            });
+    }
+
+    fn show_diagnostics_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let Some(st) = self.state.clone() else {
+            ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
+            return;
+        };
+        ui.label(RichText::new("Diagnostics & Rule Rehearsal").size(20.0).strong().color(pal.text_primary));
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (DiagTab::Rehearse, "Rehearse a Rule"),
+                (DiagTab::Stutter, "Stutter & Voice"),
+                (DiagTab::Receipts, "Why Direct? (Receipts)"),
+                (DiagTab::RouteCheck, "Route Check"),
+            ] {
+                let active = self.diag_tab == tab;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(13.0)
+                        .strong()
+                        .color(if active { pal.accent_fg } else { pal.text_primary }),
+                )
+                .fill(if active { pal.accent } else { pal.surface })
+                .stroke(Stroke::new(1.0, if active { pal.accent } else { pal.hairline }))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(110.0, 32.0));
+                if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.diag_tab = tab;
+                    if tab == DiagTab::Receipts {
+                        self.send(IpcRequest::GetReceipts);
+                    }
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| match self.diag_tab {
+            DiagTab::Rehearse => self.show_rehearse_tab(ui, &st, pal),
+            DiagTab::Stutter => self.show_stutter_tab(ui, &st, pal),
+            DiagTab::Receipts => self.show_receipts_tab(ui, pal),
+            DiagTab::RouteCheck => self.show_route_check_tab(ui, pal),
+        });
+    }
+
+    fn show_settings_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let Some(st) = self.state.clone() else {
+            ui.label(RichText::new("Waiting for SplitVPN service...").color(pal.text_secondary));
+            return;
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(RichText::new("Settings").size(20.0).strong().color(pal.text_primary));
+            ui.add_space(12.0);
+
+            if let Some(msg) = &self.support_notice {
+                ui.label(RichText::new(msg).color(pal.protected));
+                ui.add_space(8.0);
+            }
+
+            // Connection & Profile card
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Connection & WireGuard Profile").size(15.0).strong().color(pal.text_primary));
+                    ui.add_space(8.0);
+                    let loc = self.active_location(&st);
+                    ui.label(
+                        RichText::new(format!("Active location: {} ({})", loc.display_title(), loc.source_note))
+                            .color(pal.text_secondary),
+                    );
+                    if let Some(ep) = &st.endpoint {
+                        ui.label(RichText::new(format!("Endpoint: {ep}")).monospace().small().color(pal.text_secondary));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::secondary_button(ui, "Import WireGuard .conf...", pal).clicked() {
+                            self.import_conf_dialog(&st);
+                        }
+                        if widgets::secondary_button(ui, "Reconnect tunnel", pal).clicked() {
+                            self.send(IpcRequest::ReconnectNow);
+                        }
+                        if widgets::secondary_button(ui, "Export redacted support bundle", pal).clicked() {
+                            self.send(IpcRequest::ExportRedactedSupport);
+                        }
+                    });
+                });
+
+            ui.add_space(12.0);
+
+            // Behavior & Protection card
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Protection Behavior").size(15.0).strong().color(pal.text_primary));
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        let mut ac = st.auto_connect_enabled;
+                        if widgets::toggle_switch(ui, &mut ac, pal).clicked() {
+                            self.send(IpcRequest::SetAutoConnect { enabled: ac });
+                        }
+                        ui.label(RichText::new("Auto-Connect when protected apps launch (saved across restarts)").color(pal.text_primary));
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        let mut dns = st.tunnel_dns;
+                        if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
+                            self.send(IpcRequest::SetConfig {
+                                use_own_config: st.use_own_config,
+                                config_name: st.config_name.clone(),
+                                config_text: None,
+                                tunnel_dns: dns,
+                                warp_tos_accepted: true,
+                            });
+                        }
+                        ui.label(RichText::new("Send System DNS (port 53) through tunnel (optional)").color(pal.text_primary));
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        let mut lineage = st.protect_child_processes;
+                        if widgets::toggle_switch(ui, &mut lineage, pal).clicked() {
+                            self.send(IpcRequest::SetLineagePolicy { enabled: lineage });
+                        }
+                        ui.label(RichText::new("Protect child helper processes spawned by selected launchers").color(pal.text_primary));
+                    });
+                    ui.label(
+                        RichText::new(format!("Excluded anti-cheat/crash helpers: {}", DEFAULT_EXCLUDED_HELPERS.join(", ")))
+                            .small()
+                            .color(pal.text_secondary),
+                    );
+                });
+
+            ui.add_space(12.0);
+
+            // Per-App Voice Priority card
+            if !st.apps.is_empty() {
+                egui::Frame::new()
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.hairline))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Outbound Voice Priority").size(15.0).strong().color(pal.text_primary));
+                        ui.label(
+                            RichText::new("Selected apps jump ahead of bulk uploads inside the tunnel queue.")
+                                .small()
+                                .color(pal.text_secondary),
+                        );
+                        ui.add_space(8.0);
+                        for path in &st.apps {
+                            let exe = file_name(path);
+                            let mut on = st.voice_priority_apps.iter().any(|v| v.eq_ignore_ascii_case(&exe));
+                            ui.horizontal(|ui| {
+                                if widgets::toggle_switch(ui, &mut on, pal).clicked() {
+                                    self.send(IpcRequest::SetVoicePriority { app_name: exe.clone(), enabled: on });
+                                }
+                                draw_app_icon(ui, &mut self.icons, path, pal);
+                                ui.label(RichText::new(&exe).color(pal.text_primary));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            }
+        });
     }
 
     fn show_rehearse_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
         ui.label(
-            RichText::new("Rehearse a Rule: compare Current vs Proposed policy side by side. Zero packets are sent and live rules stay untouched until you Start Trial or Apply.")
+            RichText::new("Compare Current vs Proposed policy side by side. Zero packets are sent and live rules stay untouched until you Start Trial or Apply.")
                 .small()
                 .color(pal.text_secondary),
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Rehearse adding an .exe...").clicked()
+            if widgets::secondary_button(ui, "Rehearse adding .exe...", pal).clicked()
                 && let Some(p) = rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()
             {
                 self.start_rehearsal(ProposedRuleChange::AddApp { path: p });
             }
-            let dns_lbl = if st.tunnel_dns {
-                "Rehearse turning DNS redirect OFF"
-            } else {
-                "Rehearse turning DNS redirect ON"
-            };
-            if ui.button(dns_lbl).clicked() {
+            let dns_lbl = if st.tunnel_dns { "Rehearse DNS OFF" } else { "Rehearse DNS ON" };
+            if widgets::secondary_button(ui, dns_lbl, pal).clicked() {
                 self.start_rehearsal(ProposedRuleChange::SetTunnelDns { enabled: !st.tunnel_dns });
             }
             if let Some(first_running) = self.running.items().first().map(|r| r.path.clone())
-                && ui.button(format!("Rehearse adding {}", file_name(&first_running))).clicked()
+                && widgets::secondary_button(ui, &format!("Rehearse {}", file_name(&first_running)), pal).clicked()
             {
                 self.start_rehearsal(ProposedRuleChange::AddApp { path: first_running });
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         let Some(report) = self.rehearsal_report.clone() else {
-            ui.label(
-                RichText::new("Pick any candidate rule change above to replay local traffic samples side by side.")
-                    .color(pal.text_secondary),
-            );
+            ui.label(RichText::new("Pick any candidate rule change above to preview its exact routing impact.").color(pal.text_secondary));
             return;
         };
 
@@ -1430,7 +1453,7 @@ impl App {
         if let Some(note) = &report.unobserved_note {
             ui.label(RichText::new(note).small().color(pal.warning));
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         let outcome_color = |o: RouteOutcome| -> egui::Color32 {
             match o {
@@ -1448,13 +1471,13 @@ impl App {
             } else if row.changed {
                 Stroke::new(1.0, pal.warning)
             } else {
-                Stroke::new(1.0, pal.border)
+                Stroke::new(1.0, pal.hairline)
             };
             egui::Frame::new()
                 .fill(pal.surface)
                 .stroke(border)
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(8))
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&row.sample_label).strong().color(pal.text_primary));
@@ -1470,16 +1493,16 @@ impl App {
                     });
                     ui.label(RichText::new(&row.reason).small().color(pal.text_secondary));
                 });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
 
         if let Some(change) = self.rehearsal_change.clone() {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if pill_button(ui, true, "Start 60s trial (auto-undo)", pal).clicked() {
+                if widgets::secondary_button(ui, "Start 60s trial (auto-undo)", pal).clicked() {
                     self.send(IpcRequest::StartTrial { change: change.clone(), duration_secs: 60 });
                 }
-                if ui.button("Apply permanently").clicked() {
+                if widgets::secondary_button(ui, "Apply permanently", pal).clicked() {
                     let (apps, dns) = change.apply_to(&st.apps, st.tunnel_dns);
                     if apps != st.apps {
                         self.send(IpcRequest::SetApps { apps });
@@ -1496,7 +1519,7 @@ impl App {
                     self.rehearsal_change = None;
                     self.rehearsal_report = None;
                 }
-                if ui.button("Discard").clicked() {
+                if widgets::secondary_button(ui, "Discard", pal).clicked() {
                     self.rehearsal_change = None;
                     self.rehearsal_report = None;
                 }
@@ -1506,16 +1529,9 @@ impl App {
 
     fn show_stutter_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
         ui.label(
-            RichText::new("Time-aligned local stutter diagnostics & outbound voice priority")
-                .strong()
-                .color(pal.text_primary),
-        );
-        ui.label(
-            RichText::new(
-                "Measured locally on this PC. External ISP hops beyond the WireGuard peer are outside SplitVPN's visibility.",
-            )
-            .small()
-            .color(pal.text_secondary),
+            RichText::new("Measured locally on this PC. External ISP hops beyond the WireGuard peer are outside SplitVPN's visibility.")
+                .small()
+                .color(pal.text_secondary),
         );
         ui.add_space(6.0);
 
@@ -1525,33 +1541,28 @@ impl App {
             st.voice_priority_apps.join(", ")
         };
         ui.label(
-            RichText::new(format!("Voice-priority apps (jump ahead of bulk uploads): {prio_list}"))
+            RichText::new(format!("Voice-priority apps: {prio_list}"))
                 .small()
                 .color(pal.accent_text),
         );
         ui.add_space(8.0);
 
         if st.stutter_samples.is_empty() {
-            ui.label(
-                RichText::new("No local stutter samples recorded yet. Click a live route arc while connected.")
-                    .color(pal.text_secondary),
-            );
+            ui.label(RichText::new("No local stutter samples recorded yet.").color(pal.text_secondary));
             return;
         }
 
         let chart_w = ui.available_width().max(260.0);
-        let chart_h = 116.0;
+        let chart_h = 132.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), egui::Sense::hover());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, CornerRadius::same(8), pal.surface);
-        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+        p.rect_filled(rect, CornerRadius::same(10), pal.surface);
+        p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal.hairline), egui::StrokeKind::Inside);
 
         let n = st.stutter_samples.len().max(1);
-        let pad_x = 10.0;
-        let pad_y = 20.0;
-        let inner = rect.shrink2(Vec2::new(pad_x, 8.0));
-        let plot_top = inner.top() + pad_y;
-        let plot_h = (inner.height() - pad_y - 16.0).max(28.0);
+        let inner = rect.shrink2(Vec2::new(12.0, 10.0));
+        let plot_top = inner.top() + 20.0;
+        let plot_h = (inner.height() - 36.0).max(32.0);
         let col_w = inner.width() / n as f32;
 
         p.text(
@@ -1589,14 +1600,14 @@ impl App {
             if bulk_h > 0.5 {
                 p.rect_filled(
                     egui::Rect::from_min_max(egui::pos2(x0, base_y - bulk_h), egui::pos2(x1, base_y)),
-                    CornerRadius::same(1),
+                    CornerRadius::same(2),
                     pal.border,
                 );
             }
             if voice_h > 0.5 {
                 p.rect_filled(
                     egui::Rect::from_min_max(egui::pos2(x0, base_y - voice_h), egui::pos2(x1, base_y)),
-                    CornerRadius::same(1),
+                    CornerRadius::same(2),
                     pal.accent_text,
                 );
             }
@@ -1627,8 +1638,7 @@ impl App {
             pal.warning,
         );
 
-        ui.add_space(8.0);
-        ui.label(RichText::new("Recent aligned samples (keyboard table equivalent)").small().strong().color(pal.text_secondary));
+        ui.add_space(10.0);
         for s in st.stutter_samples.iter().rev().take(6) {
             let rtt_txt = s.peer_rtt_ms.map(|m| format!("{m:>3} ms")).unwrap_or_else(|| "Unavailable".into());
             let delay_ms = s.local_queue_delay_us as f64 / 1000.0;
@@ -1646,19 +1656,17 @@ impl App {
 
     fn show_receipts_tab(&mut self, ui: &mut egui::Ui, pal: Palette) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Recent content-free routing decisions (zero IPs or payloads stored)").small().color(pal.text_secondary));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Export redacted support bundle").clicked() {
-                    self.send(IpcRequest::ExportRedactedSupport);
-                }
-                if ui.button("Refresh").clicked() {
-                    self.send(IpcRequest::GetReceipts);
-                }
-            });
+            ui.label(RichText::new("Content-free routing decisions (zero IPs or payloads stored)").small().color(pal.text_secondary));
+            if widgets::secondary_button(ui, "Refresh", pal).clicked() {
+                self.send(IpcRequest::GetReceipts);
+            }
+            if widgets::secondary_button(ui, "Export redacted bundle", pal).clicked() {
+                self.send(IpcRequest::ExportRedactedSupport);
+            }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         if self.receipts.is_empty() {
-            ui.label(RichText::new("No flow decisions recorded yet. Start a protected app to populate receipts.").color(pal.text_secondary));
+            ui.label(RichText::new("No flow decisions recorded yet.").color(pal.text_secondary));
             return;
         }
         for r in &self.receipts {
@@ -1669,9 +1677,9 @@ impl App {
             };
             egui::Frame::new()
                 .fill(pal.surface)
-                .stroke(Stroke::new(1.0, pal.border))
+                .stroke(Stroke::new(1.0, pal.hairline))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(8))
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(badge).monospace().strong().color(col));
@@ -1682,56 +1690,32 @@ impl App {
                     });
                     ui.label(RichText::new(&r.explanation).small().color(pal.text_secondary));
                 });
-            ui.add_space(4.0);
-        }
-    }
-
-    fn show_profile_tab(&mut self, ui: &mut egui::Ui, st: &ServiceState, pal: Palette) {
-        let loc = self.active_location(st);
-        ui.label(RichText::new(format!("Current server location: {} ({})", loc.display_title(), loc.source_note)).strong().color(pal.text_primary));
-        if let Some(ep) = &st.endpoint {
-            ui.label(RichText::new(format!("WireGuard endpoint: {ep}")).monospace().small().color(pal.text_secondary));
-        }
-        if let Some(ip) = &st.tunnel_ip {
-            ui.label(RichText::new(format!("Tunnel IP: {ip}")).monospace().small().color(pal.text_secondary));
-        }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Default mode uses free personal Cloudflare WARP (Terms of Service are included in README.md). You can import any custom WireGuard .conf at any time.")
-                .small()
-                .color(pal.text_secondary),
-        );
-        ui.add_space(6.0);
-        if ui.button("Import custom WireGuard .conf...").clicked() {
-            self.import_conf_dialog(st);
+            ui.add_space(5.0);
         }
     }
 
     fn show_route_check_tab(&mut self, ui: &mut egui::Ui, pal: Palette) {
-        ui.label(RichText::new("Opt-in route check disclosure").strong().color(pal.text_primary));
         ui.label(
-            RichText::new(
-                "Nothing is sent automatically. Running a live check contacts https://api.ipify.org once through the selected route and once directly.",
-            )
-            .small()
-            .color(pal.text_secondary),
+            RichText::new("Nothing is sent automatically. Running a live check contacts https://api.ipify.org once through the selected route and once directly.")
+                .small()
+                .color(pal.text_secondary),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Load offline sample result").clicked() {
+            if widgets::secondary_button(ui, "Load offline sample", pal).clicked() {
                 self.load_offline_route_fixture();
             }
-            if ui.button("Clear result").clicked() {
+            if widgets::secondary_button(ui, "Clear", pal).clicked() {
                 self.route_check = None;
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         if let Some(res) = &self.route_check {
             egui::Frame::new()
                 .fill(pal.surface)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     if res.is_offline_fixture {
                         ui.label(RichText::new("OFFLINE FIXTURE (SIMULATED)").small().strong().color(pal.warning));
@@ -1742,8 +1726,6 @@ impl App {
                     ui.label(RichText::new(format!("Unselected egress: {}", res.unselected_egress)).monospace().small());
                     ui.label(RichText::new(format!("DNS scope:         {}", res.dns_scope)).small().color(pal.text_secondary));
                 });
-        } else {
-            ui.label(RichText::new("No route check run yet.").color(pal.text_secondary));
         }
     }
 }
@@ -1751,8 +1733,8 @@ impl App {
 pub fn run(demo: Option<DemoScenario>, initial_theme: ThemeMode, zoom: f32) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 670.0])
-            .with_min_inner_size([660.0, 500.0])
+            .with_inner_size([980.0, 660.0])
+            .with_min_inner_size([720.0, 520.0])
             .with_title("SplitVPN"),
         ..Default::default()
     };
@@ -1760,6 +1742,7 @@ pub fn run(demo: Option<DemoScenario>, initial_theme: ThemeMode, zoom: f32) -> e
         "SplitVPN",
         options,
         Box::new(move |cc| {
+            theme::install_system_fonts(&cc.egui_ctx);
             if (zoom - 1.0).abs() > 0.01 {
                 cc.egui_ctx.set_zoom_factor(zoom);
             }
@@ -1784,20 +1767,16 @@ mod tests {
         list.update(vec![row("Discord.exe"), row("opera.exe")], false, t0);
         assert_eq!(list.items().len(), 2);
 
-        // While hovered (`frozen = true`), closing Discord + launching Steam must NOT shift rows!
         list.update(vec![row("opera.exe"), row("Steam.exe")], true, t0 + Duration::from_secs(1));
         assert_eq!(list.items()[0].name, "Discord.exe");
         assert_eq!(list.items().len(), 2);
 
-        // Once pointer leaves (`frozen = false`), pending update applies cleanly:
-        // Discord stays in place during 5s exit grace (no sudden jump!), Steam appends at bottom.
         list.flush_if_unfrozen(false, t0 + Duration::from_secs(2));
         assert_eq!(list.items().len(), 3);
         assert_eq!(list.items()[0].name, "Discord.exe");
         assert!(!list.items()[0].alive);
         assert_eq!(list.items()[2].name, "Steam.exe");
 
-        // After >5s grace expires, closed Discord quietly drops out.
         list.update(vec![row("opera.exe"), row("Steam.exe")], false, t0 + Duration::from_secs(8));
         assert_eq!(list.items().len(), 2);
         assert_eq!(list.items()[0].name, "opera.exe");
@@ -1808,7 +1787,7 @@ mod tests {
     fn filters_windows_system_noise_from_running_apps_picker() {
         assert!(is_background_noise(r"c:\windows\system32\svchost.exe", "svchost.exe"));
         assert!(is_background_noise(r"c:\apps\splitvpn-svc.exe", "splitvpn-svc.exe"));
-        assert!(is_background_noise(r"c:\apps\crashpad_handler.exe", "crashpad_handler.exe"));
+        assert!(is_background_noise(r"c:\apps\mqrdcrashpadhandler.exe", "MQRDCrashpadHandler.exe"));
         assert!(!is_background_noise(r"c:\apps\discord\discord.exe", "Discord.exe"));
     }
 }

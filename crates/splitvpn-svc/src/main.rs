@@ -82,7 +82,7 @@ impl ServiceRuntime {
     fn new(data_root: PathBuf, windivert_dir: PathBuf, stop_flag: Arc<AtomicBool>) -> Self {
         Self {
             ctrl: AutoConnectController::new(Duration::from_secs(DEFAULT_GRACE_SECS)),
-            settings: Settings { tunnel_dns: false, warp_tos_accepted: true, ..Default::default() },
+            settings: Settings { tunnel_dns: false, warp_tos_accepted: true, auto_connect: true, ..Default::default() },
             config_name: None,
             owner_sid: None,
             engine: None,
@@ -131,6 +131,7 @@ impl ServiceRuntime {
         if path.exists() && !win::is_reparse_point(&path) {
             if let Ok(s) = Settings::load(&path) {
                 self.settings = s;
+                self.ctrl.apply_startup_preference(self.settings.auto_connect);
             }
         }
         // Load DPAPI-protected WireGuard profile from service vault (never plaintext on disk).
@@ -166,8 +167,8 @@ impl ServiceRuntime {
         self.cached_warp = None;
         self.active_apps.clear();
         self.trial = TimedTrialTracker::default();
-        self.settings = Settings { tunnel_dns: false, warp_tos_accepted: true, ..Default::default() };
-        self.ctrl.set_override(OverrideMode::AutoConnect);
+        self.settings = Settings { tunnel_dns: false, warp_tos_accepted: true, auto_connect: true, ..Default::default() };
+        self.ctrl.apply_startup_preference(true);
     }
 
     fn invalidate_prep(&mut self) {
@@ -462,6 +463,7 @@ impl ServiceRuntime {
 
         ServiceState {
             override_mode: self.ctrl.override_mode(),
+            auto_connect_enabled: self.ctrl.auto_connect_enabled(),
             enforcement,
             handshake,
             data_path,
@@ -528,6 +530,13 @@ impl ServiceRuntime {
                 self.reconcile(Instant::now());
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
+            IpcRequest::SetAutoConnect { enabled } => {
+                self.settings.auto_connect = enabled;
+                self.ctrl.set_auto_connect_enabled(enabled);
+                self.save_user_settings();
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
             IpcRequest::SetApps { apps } => {
                 if apps.len() > MAX_APPS_COUNT {
                     return IpcResponse::Error {
@@ -543,11 +552,18 @@ impl ServiceRuntime {
                 self.settings.apps = apps;
                 self.last_error = None;
                 self.save_user_settings();
-                // Arm WFP idle guard BEFORE stopping engine so zero packets leak (M-1 fix).
-                if self.engine.is_some() {
-                    self.ensure_idle_guard();
-                    self.stop_engine();
+                // Hot-swap rules into the live Engine with ZERO disconnect/re-handshake!
+                // Only tear down if the user removed the very last protected app.
+                if let Some(eng) = &self.engine {
+                    if self.settings.apps.is_empty() {
+                        self.stop_engine();
+                        self.clear_blocker();
+                    } else {
+                        eng.update_rules(AppRules::new(&self.settings.apps));
+                    }
                 }
+                let mut sys = sysinfo::System::new();
+                self.scan_running_selected(&mut sys);
                 self.reconcile(Instant::now());
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }

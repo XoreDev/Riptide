@@ -78,6 +78,8 @@ pub enum TrayVisualState {
 #[serde(default)]
 pub struct ServiceState {
     pub override_mode: OverrideMode,
+    /// Persisted user preference: stays ON or OFF across disconnects, closes, and restarts.
+    pub auto_connect_enabled: bool,
     pub enforcement: EnforcementState,
     pub handshake: HandshakeState,
     pub data_path: DataPathState,
@@ -195,6 +197,7 @@ pub enum DesiredEngine {
 #[derive(Debug)]
 pub struct AutoConnectController {
     override_mode: OverrideMode,
+    auto_connect_enabled: bool,
     grace_period: Duration,
     grace_started: Option<Instant>,
     tunnel_active: bool,
@@ -205,6 +208,7 @@ impl AutoConnectController {
     pub fn new(grace_period: Duration) -> Self {
         Self {
             override_mode: OverrideMode::AutoConnect,
+            auto_connect_enabled: true,
             grace_period,
             grace_started: None,
             tunnel_active: false,
@@ -214,6 +218,35 @@ impl AutoConnectController {
 
     pub fn override_mode(&self) -> OverrideMode {
         self.override_mode
+    }
+
+    pub fn auto_connect_enabled(&self) -> bool {
+        self.auto_connect_enabled
+    }
+
+    /// Update the persisted Auto-Connect preference WITHOUT hijacking the
+    /// current session's connected/disconnected state.
+    pub fn set_auto_connect_enabled(&mut self, enabled: bool) {
+        self.auto_connect_enabled = enabled;
+        // Never force-connect while the user is manually disconnected (`ExplicitlyOff`).
+        // If passively sitting in `AutoConnect` and turned OFF, release passive arming.
+        if !enabled && self.override_mode == OverrideMode::AutoConnect {
+            self.override_mode = if self.tunnel_active {
+                OverrideMode::ManualAlwaysOn
+            } else {
+                OverrideMode::ExplicitlyOff
+            };
+        }
+    }
+
+    /// Apply persisted preference on startup / session restore.
+    pub fn apply_startup_preference(&mut self, auto_connect: bool) {
+        self.auto_connect_enabled = auto_connect;
+        self.override_mode = if auto_connect {
+            OverrideMode::AutoConnect
+        } else {
+            OverrideMode::ExplicitlyOff
+        };
     }
 
     pub fn set_override(&mut self, mode: OverrideMode) {
@@ -394,5 +427,30 @@ mod tests {
         let st: ServiceState = serde_json::from_str(raw).expect("additive forward compat");
         assert_eq!(st.override_mode, OverrideMode::AutoConnect);
         assert_eq!(st.enforcement, EnforcementState::Off);
+    }
+
+    #[test]
+    fn auto_connect_preference_persists_across_disconnect_and_does_not_force_connect() {
+        let t0 = Instant::now();
+        let mut ctrl = AutoConnectController::new(Duration::from_secs(15));
+        ctrl.apply_startup_preference(true);
+        assert!(ctrl.auto_connect_enabled());
+
+        // User disconnects manually: preference stays true!
+        ctrl.set_override(OverrideMode::ExplicitlyOff);
+        assert!(ctrl.auto_connect_enabled());
+        assert_eq!(ctrl.evaluate(1, 1, t0), (DesiredEngine::Off, None));
+
+        // Toggling auto_connect OFF then ON while disconnected MUST NOT force-connect immediately.
+        ctrl.set_auto_connect_enabled(false);
+        assert!(!ctrl.auto_connect_enabled());
+        ctrl.set_auto_connect_enabled(true);
+        assert!(ctrl.auto_connect_enabled());
+        assert_eq!(ctrl.evaluate(1, 1, t0), (DesiredEngine::Off, None));
+
+        // Fresh startup with saved auto_connect=true arms and connects automatically.
+        let mut rebooted = AutoConnectController::new(Duration::from_secs(15));
+        rebooted.apply_startup_preference(true);
+        assert_eq!(rebooted.evaluate(1, 1, t0), (DesiredEngine::TunnelActive, None));
     }
 }

@@ -49,6 +49,9 @@ struct Shared {
     capture: Divert,
     flow_track: Option<Divert>,
     flow_index: Mutex<FlowOwnerIndex>,
+    /// Live hot-swappable app rules (adding/removing apps never restarts WireGuard).
+    rules_gen: AtomicU64,
+    rules: Mutex<Arc<AppRules>>,
     stop: AtomicBool,
     stop_mu: Mutex<bool>,
     stop_cv: Condvar,
@@ -74,12 +77,23 @@ impl Shared {
 struct OsOwners {
     flow_index: Arc<Shared>,
     table: OwnerTable,
-    rules: AppRules,
+    rules: Arc<AppRules>,
+    rules_gen: u64,
     pid_cache: PidRuleCache,
 }
 
 impl OsOwners {
+    fn sync_rules(&mut self) {
+        let cur_gen = self.flow_index.rules_gen.load(Ordering::Acquire);
+        if cur_gen != self.rules_gen {
+            self.rules = self.flow_index.rules.lock().unwrap().clone();
+            self.rules_gen = cur_gen;
+            self.pid_cache = PidRuleCache::default();
+        }
+    }
+
     fn pid_selected(&mut self, pid: u32) -> bool {
+        self.sync_rules();
         self.pid_cache.is_selected(pid, &self.rules, win::process_identity)
     }
 }
@@ -190,6 +204,7 @@ impl Engine {
             allows: Box::new(move |ip| allowed.allows_v4(ip)),
         });
 
+        let initial_rules = Arc::new(rules);
         let shared = Arc::new(Shared {
             tunn: Mutex::new(tunn),
             router: Mutex::new(router),
@@ -200,6 +215,8 @@ impl Engine {
             capture,
             flow_track,
             flow_index: Mutex::new(FlowOwnerIndex::default()),
+            rules_gen: AtomicU64::new(1),
+            rules: Mutex::new(initial_rules.clone()),
             stop: AtomicBool::new(false),
             stop_mu: Mutex::new(false),
             stop_cv: Condvar::new(),
@@ -210,7 +227,8 @@ impl Engine {
         let owners = OsOwners {
             flow_index: shared.clone(),
             table: OwnerTable::default(),
-            rules,
+            rules: initial_rules,
+            rules_gen: 1,
             pid_cache: PidRuleCache::default(),
         };
 
@@ -255,6 +273,12 @@ impl Engine {
 
     pub fn receipts(&self) -> Vec<crate::receipts::DecisionReceipt> {
         self.shared.router.lock().unwrap().receipts.snapshot(Instant::now())
+    }
+
+    /// Hot-swap protected app rules in place with zero tunnel disconnect or re-handshake.
+    pub fn update_rules(&self, new_rules: AppRules) {
+        *self.shared.rules.lock().unwrap() = Arc::new(new_rules);
+        self.shared.rules_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn stop(mut self) {

@@ -61,6 +61,9 @@ pub enum IpcRequest {
     SetOverride {
         mode: OverrideMode,
     },
+    SetAutoConnect {
+        enabled: bool,
+    },
     SetApps {
         apps: Vec<PathBuf>,
     },
@@ -210,6 +213,7 @@ pub fn authorize_request(
         | IpcRequest::SetVoicePriority { .. }
         | IpcRequest::ExportRedactedSupport
         | IpcRequest::SetOverride { .. }
+        | IpcRequest::SetAutoConnect { .. }
         | IpcRequest::SetApps { .. }
         | IpcRequest::SetConfig { .. }
         | IpcRequest::ReconnectNow => {

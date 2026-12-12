@@ -2,7 +2,7 @@
 //! and offline country/exit location resolver (0 fps at rest, zero network calls).
 
 use crate::theme::Palette;
-use eframe::egui::{self, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use std::f32::consts::PI;
 
 pub const MIN_GLOBE_ZOOM: f32 = 1.0;
@@ -45,10 +45,8 @@ impl ExitLocation {
 
 #[derive(Clone, Debug)]
 pub struct RouteArc {
-    pub app_label: String,
     pub origin: Option<GeoPoint>,
     pub exit: Option<GeoPoint>,
-    pub status_label: String,
     pub is_protected: bool,
     pub is_blocked: bool,
     pub rtt_ms: Option<u32>,
@@ -58,11 +56,12 @@ pub struct GlobeView {
     pub center_lat_deg: f32,
     pub center_lon_deg: f32,
     pub zoom: f32,
+    pub is_hovered: bool,
 }
 
 impl Default for GlobeView {
     fn default() -> Self {
-        Self { center_lat_deg: 36.0, center_lon_deg: 28.0, zoom: 1.0 }
+        Self { center_lat_deg: 36.0, center_lon_deg: 28.0, zoom: 1.0, is_hovered: false }
     }
 }
 
@@ -104,6 +103,7 @@ impl GlobeView {
     pub fn show(&mut self, ui: &mut egui::Ui, pal: Palette, routes: &[RouteArc], height: f32) -> Option<usize> {
         let width = ui.available_width().max(240.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+        self.is_hovered = resp.hovered() || ui.rect_contains_pointer(rect);
 
         if resp.dragged() {
             let d = resp.drag_delta();
@@ -112,28 +112,35 @@ impl GlobeView {
             self.center_lat_deg = (self.center_lat_deg + d.y * scale).clamp(-75.0, 75.0);
         }
 
-        // Smooth bounded scroll-wheel zoom when hovering the globe canvas.
-        if resp.hovered() {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        // Smooth bounded scroll-wheel zoom when hovering the globe canvas AND consume
+        // the scroll delta so parent ScrollAreas never move when zooming the globe.
+        if self.is_hovered {
+            let scroll_y = ui.ctx().input_mut(|i| {
+                let y = i.smooth_scroll_delta.y;
+                if y.abs() > 0.1 {
+                    i.smooth_scroll_delta = Vec2::ZERO;
+                }
+                y
+            });
             if scroll_y.abs() > 0.5 {
-                let step = (scroll_y / 240.0).clamp(-0.35, 0.35);
+                let step = (scroll_y / 220.0).clamp(-0.35, 0.35);
                 self.adjust_zoom(step);
             }
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(10), pal.globe_ocean);
-        painter.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, CornerRadius::same(12), pal.globe_ocean);
+        painter.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0, pal.hairline), egui::StrokeKind::Inside);
 
-        let bottom_caption_h = 26.0;
+        let bottom_caption_h = 30.0;
         let globe_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - bottom_caption_h));
-        let base_radius = (globe_rect.width().min(globe_rect.height()) * 0.45).max(48.0);
+        let base_radius = (globe_rect.width().min(globe_rect.height()) * 0.46).max(52.0);
         let radius = base_radius * self.zoom;
         let center = globe_rect.center();
 
-        // Sphere disc and subtle outer horizon ring.
-        painter.circle_filled(center, radius, pal.surface);
-        painter.circle_stroke(center, radius, Stroke::new(1.3, pal.border));
+        // Subtle outer horizon ring + sphere disc.
+        painter.circle_filled(center, radius, pal.globe_sphere);
+        painter.circle_stroke(center, radius, Stroke::new(1.2, pal.border));
 
         // Graticule (parallels + meridians).
         let grid_stroke = Stroke::new(0.8, pal.globe_grid);
@@ -204,14 +211,19 @@ impl GlobeView {
                 if let Some((nx, ny)) = self.project(exit.lat_deg, exit.lon_deg) {
                     let p = Pos2::new(center.x + nx * radius, center.y + ny * radius);
                     painter.circle_filled(p, 5.5, arc_color);
-                    painter.circle_stroke(p, 8.5, Stroke::new(1.6, arc_color));
-                    painter.text(
-                        p + Vec2::new(11.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        &exit.label,
-                        egui::FontId::proportional(12.0),
-                        pal.text_primary,
-                    );
+                    painter.circle_stroke(p, 9.0, Stroke::new(1.5, arc_color));
+                    // Crisp floating label pill so the city tag never clashes with coastlines.
+                    let tag_text = match r.rtt_ms {
+                        Some(ms) => format!("{}  ·  {} ms", exit.label, ms),
+                        None => exit.label.clone(),
+                    };
+                    let font = egui::FontId::proportional(11.5);
+                    let galley = painter.layout_no_wrap(tag_text, font, pal.text_primary);
+                    let tag_pos = p + Vec2::new(13.0, -galley.size().y * 0.5 - 3.0);
+                    let tag_rect = Rect::from_min_size(tag_pos, galley.size() + Vec2::new(12.0, 6.0));
+                    painter.rect_filled(tag_rect, CornerRadius::same(6), pal.surface);
+                    painter.rect_stroke(tag_rect, CornerRadius::same(6), Stroke::new(1.0, pal.hairline), egui::StrokeKind::Inside);
+                    painter.galley(tag_pos + Vec2::new(6.0, 3.0), galley, pal.text_primary);
                     if resp.clicked() && resp.interact_pointer_pos().is_some_and(|mp| mp.distance(p) <= 22.0) {
                         clicked_arc = Some(idx);
                     }
@@ -219,57 +231,55 @@ impl GlobeView {
             }
         }
 
-        // Caption strip at bottom-left.
+        // Subtle bottom-left status caption.
         let caption = if routes.iter().any(|r| r.exit.is_some()) {
-            format!("Drag to rotate  |  Scroll to zoom ({:.1}x)  |  0 fps at rest", self.zoom)
+            format!("Drag to rotate  |  Scroll to zoom ({:.1}x)", self.zoom)
         } else if routes.is_empty() {
-            format!("Drag to explore  |  Scroll to zoom ({:.1}x)  |  Ready to connect", self.zoom)
+            format!("Drag to explore  |  Scroll to zoom ({:.1}x)", self.zoom)
         } else {
             "Exit location: Unknown (not verified from server metadata)".into()
         };
         painter.text(
-            Pos2::new(rect.left() + 12.0, rect.bottom() - 8.0),
+            Pos2::new(rect.left() + 14.0, rect.bottom() - 10.0),
             egui::Align2::LEFT_BOTTOM,
             caption,
             egui::FontId::proportional(11.0),
             pal.text_secondary,
         );
 
-        // Accessible bounded zoom controls overlaid cleanly in top-right of globe card
-        // (`new_child` keeps the parent layout cursor at the bottom of `rect`).
-        let ctrl_rect = Rect::from_min_size(Pos2::new(rect.right() - 122.0, rect.top() + 8.0), Vec2::new(114.0, 26.0));
-        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(ctrl_rect));
+        // Sleek bespoke floating zoom capsule in bottom-right (`new_child` keeps layout cursor untouched).
+        let cap_rect = Rect::from_min_size(Pos2::new(rect.right() - 118.0, rect.bottom() - 34.0), Vec2::new(106.0, 26.0));
+        painter.rect_filled(cap_rect, CornerRadius::same(7), pal.surface);
+        painter.rect_stroke(cap_rect, CornerRadius::same(7), Stroke::new(1.0, pal.hairline), egui::StrokeKind::Inside);
+
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(cap_rect));
         child_ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .add_enabled(
-                    self.zoom > MIN_GLOBE_ZOOM + 0.01,
-                    egui::Button::new(RichText::new("-").strong().color(pal.text_primary)).min_size(Vec2::new(26.0, 22.0)),
-                )
-                .on_hover_text("Zoom out")
-                .clicked()
-            {
-                self.adjust_zoom(-0.3);
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(format!("{:.1}x", self.zoom)).small().color(pal.text_primary))
-                        .min_size(Vec2::new(42.0, 22.0)),
-                )
-                .on_hover_text("Reset zoom to 1.0x")
-                .clicked()
-            {
-                self.set_zoom(1.0);
-            }
-            if ui
-                .add_enabled(
-                    self.zoom < MAX_GLOBE_ZOOM - 0.01,
-                    egui::Button::new(RichText::new("+").strong().color(pal.text_primary)).min_size(Vec2::new(26.0, 22.0)),
-                )
-                .on_hover_text("Zoom in (max 2.8x)")
-                .clicked()
-            {
-                self.adjust_zoom(0.3);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let segs = [
+                ("-", self.zoom > MIN_GLOBE_ZOOM + 0.01, -0.3_f32, 30.0_f32, "Zoom out"),
+                ("rst", true, 0.0_f32, 46.0_f32, "Reset zoom to 1.0x"),
+                ("+", self.zoom < MAX_GLOBE_ZOOM - 0.01, 0.3_f32, 30.0_f32, "Zoom in (max 2.8x)"),
+            ];
+            for (kind, enabled, delta, w, tip) in segs {
+                let (r, b) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+                let b = if enabled {
+                    b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+                } else {
+                    b
+                };
+                if enabled && b.hovered() {
+                    ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(5), pal.elevated_hover);
+                }
+                let lbl = if kind == "rst" { format!("{:.1}x", self.zoom) } else { kind.to_string() };
+                let col = if enabled { pal.text_primary } else { pal.border };
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(12.0), col);
+                if enabled && b.clicked() {
+                    if kind == "rst" {
+                        self.set_zoom(1.0);
+                    } else {
+                        self.adjust_zoom(delta);
+                    }
+                }
             }
         });
 
@@ -496,7 +506,7 @@ mod tests {
 
     #[test]
     fn orthographic_projection_culls_back_hemisphere() {
-        let g = GlobeView { center_lat_deg: 0.0, center_lon_deg: 0.0, zoom: 1.0 };
+        let g = GlobeView { center_lat_deg: 0.0, center_lon_deg: 0.0, zoom: 1.0, is_hovered: false };
         assert!(g.project(0.0, 0.0).is_some());
         assert!(g.project(0.0, 180.0).is_none());
     }

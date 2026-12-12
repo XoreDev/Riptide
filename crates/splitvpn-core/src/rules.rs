@@ -15,6 +15,9 @@ pub struct Settings {
     /// Agreed to Cloudflare's WARP Terms of Service (covered by README terms on install/use).
     #[serde(default = "yes")]
     pub warp_tos_accepted: bool,
+    /// Persisted Auto-Connect preference (survives disconnects, app closes, and PC restarts).
+    #[serde(default = "yes")]
+    pub auto_connect: bool,
     /// Full exe paths that go through the tunnel.
     pub apps: Vec<PathBuf>,
     /// Send all DNS (port 53) through the tunnel to the config's DNS server.
@@ -40,7 +43,7 @@ impl Settings {
 
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Ok(Settings { tunnel_dns: false, warp_tos_accepted: true, ..Default::default() });
+            return Ok(Settings { tunnel_dns: false, warp_tos_accepted: true, auto_connect: true, ..Default::default() });
         }
         let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
@@ -139,10 +142,12 @@ mod tests {
         let fresh = Settings::load(&path).unwrap();
         assert!(!fresh.tunnel_dns, "machine-wide DNS tunnelling optional (off by default)");
         assert!(!fresh.use_own_config && fresh.warp_tos_accepted, "WARP ready by default per README terms");
+        assert!(fresh.auto_connect, "auto_connect persisted and enabled by default");
         let s = Settings {
             config_path: Some(PathBuf::from(r"C:\vpn\home.conf")),
             apps: vec![PathBuf::from(r"C:\a.exe")],
             tunnel_dns: false,
+            auto_connect: false,
             ..Default::default()
         };
         s.save(&path).unwrap();
