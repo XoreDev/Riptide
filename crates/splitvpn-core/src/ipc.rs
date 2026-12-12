@@ -18,6 +18,7 @@
 //!   arbitrary filesystem paths for `LocalSystem` to open (C-3).
 //! - Length-prefixed frames hard-capped at 64 KiB before allocation.
 
+use crate::receipts::{DecisionReceipt, RulePreview};
 use crate::state::{OverrideMode, ServiceState};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,11 @@ pub enum IpcRequest {
         warp_tos_accepted: bool,
     },
     ReconnectNow,
+    GetReceipts,
+    PreviewRule {
+        path: PathBuf,
+    },
+    ExportRedactedSupport,
     ShutdownService,
 }
 
@@ -86,6 +92,15 @@ pub enum IpcResponse {
     },
     State {
         state: Box<ServiceState>,
+    },
+    Receipts {
+        receipts: Vec<DecisionReceipt>,
+    },
+    RulePreview {
+        preview: RulePreview,
+    },
+    SupportBundle {
+        redacted_json: String,
     },
     Ok,
     Error {
@@ -165,6 +180,9 @@ pub fn authorize_request(
             }
         }
         IpcRequest::GetState
+        | IpcRequest::GetReceipts
+        | IpcRequest::PreviewRule { .. }
+        | IpcRequest::ExportRedactedSupport
         | IpcRequest::SetOverride { .. }
         | IpcRequest::SetApps { .. }
         | IpcRequest::SetConfig { .. }

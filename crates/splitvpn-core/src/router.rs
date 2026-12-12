@@ -3,6 +3,7 @@
 
 use crate::flows::{FlowKey, FlowTable, ReverseKey, Route};
 use crate::packet::{self, Parsed, PROTO_TCP, PROTO_UDP};
+use crate::receipts::{DecisionReason, Disposition, ReceiptRing};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -36,6 +37,7 @@ pub trait Owners {
 pub struct Router {
     pub cfg: RouterConfig,
     pub flows: FlowTable,
+    pub receipts: ReceiptRing,
     v6_cache: HashMap<(u8, u16), (bool, Instant)>,
 }
 
@@ -43,7 +45,12 @@ const V6_TTL: Duration = Duration::from_secs(30);
 
 impl Router {
     pub fn new(cfg: RouterConfig) -> Self {
-        Router { cfg, flows: FlowTable::new(), v6_cache: HashMap::new() }
+        Router {
+            cfg,
+            flows: FlowTable::new(),
+            receipts: ReceiptRing::default(),
+            v6_cache: HashMap::new(),
+        }
     }
 
     fn mss(&self) -> u16 {
@@ -75,23 +82,78 @@ impl Router {
         let route = match self.flows.touch(&key, h.is_fin_or_rst(), now) {
             Some(r) => r,
             None => {
+                let proto_label = if h.proto == PROTO_TCP { "TCP" } else { "UDP" };
                 // A TCP packet without SYN for an unknown flow belongs to a
                 // connection opened before we started: leave it alone.
                 if h.proto == PROTO_TCP && !h.is_syn() {
                     self.flows.insert_direct(key, now);
+                    self.receipts.record(
+                        now,
+                        "Existing session",
+                        proto_label,
+                        Disposition::Direct,
+                        DecisionReason::PreExistingTcpDirect,
+                    );
                     return Action::Pass;
                 }
                 let dns_redirect = self.cfg.dns.filter(|_| dp == 53);
-                let selected = owners.selected_v4(h.proto, (h.src, sp), (h.dst, dp)).unwrap_or(false);
                 if let Some(dns) = dns_redirect {
                     self.flows.insert_tunnel(key, dns, if_idx, sub_if_idx, now);
-                    Route::Tunnel
-                } else if selected && (self.cfg.allows)(h.dst) {
-                    self.flows.insert_tunnel(key, h.dst, if_idx, sub_if_idx, now);
+                    self.receipts.record(
+                        now,
+                        "System DNS",
+                        proto_label,
+                        Disposition::Tunnel,
+                        DecisionReason::DnsRedirectedToTunnel,
+                    );
                     Route::Tunnel
                 } else {
-                    self.flows.insert_direct(key, now);
-                    Route::Direct
+                    match owners.selected_v4(h.proto, (h.src, sp), (h.dst, dp)) {
+                        Some(true) if (self.cfg.allows)(h.dst) => {
+                            self.flows.insert_tunnel(key, h.dst, if_idx, sub_if_idx, now);
+                            self.receipts.record(
+                                now,
+                                "Protected app",
+                                proto_label,
+                                Disposition::Tunnel,
+                                DecisionReason::MatchedRuleTunnel,
+                            );
+                            Route::Tunnel
+                        }
+                        Some(true) => {
+                            self.flows.insert_direct(key, now);
+                            self.receipts.record(
+                                now,
+                                "Protected app",
+                                proto_label,
+                                Disposition::Direct,
+                                DecisionReason::MatchedRuleOutsideAllowedIps,
+                            );
+                            Route::Direct
+                        }
+                        Some(false) => {
+                            self.flows.insert_direct(key, now);
+                            self.receipts.record(
+                                now,
+                                "Unselected app",
+                                proto_label,
+                                Disposition::Direct,
+                                DecisionReason::UnselectedAppDirect,
+                            );
+                            Route::Direct
+                        }
+                        None => {
+                            self.flows.insert_direct(key, now);
+                            self.receipts.record(
+                                now,
+                                "Unknown",
+                                proto_label,
+                                Disposition::Direct,
+                                DecisionReason::UnknownOwnerDirect,
+                            );
+                            Route::Direct
+                        }
+                    }
                 }
             }
         };
@@ -115,6 +177,15 @@ impl Router {
             _ => {
                 let sel = owners.selected_v6(h.next_header, sp).unwrap_or(false);
                 self.v6_cache.insert(k, (sel, now));
+                if sel {
+                    self.receipts.record(
+                        now,
+                        "Protected app",
+                        "IPv6",
+                        Disposition::Blocked,
+                        DecisionReason::MatchedRuleIpv6Blocked,
+                    );
+                }
                 sel
             }
         };
@@ -293,6 +364,32 @@ mod tests {
         v6[40] = PROTO_TCP;
         v6[41] = 0; // 8 bytes
         v6[48..50].copy_from_slice(&50000u16.to_be_bytes());
-        assert_eq!(r.outbound(&mut v6, 7, 1, &mut o, Instant::now()), Action::Drop);
+        let now = Instant::now();
+        assert_eq!(r.outbound(&mut v6, 7, 1, &mut o, now), Action::Drop);
+        let snap = r.receipts.snapshot(now);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].reason, DecisionReason::MatchedRuleIpv6Blocked);
+    }
+
+    #[test]
+    fn router_records_content_free_receipts_only_on_new_flows() {
+        let mut r = router(false);
+        r.cfg.allows = Box::new(|ip| ip.octets()[0] == 93);
+        let mut o = Fake { ports: vec![50000], calls: 0 };
+        let now = Instant::now();
+
+        let mut syn = tcp(LAN, 50000, WEB, 443, true, b"");
+        assert_eq!(r.outbound(&mut syn, 7, 1, &mut o, now), Action::Tunnel);
+        let mut data = tcp(LAN, 50000, WEB, 443, false, b"more");
+        assert_eq!(r.outbound(&mut data, 7, 1, &mut o, now), Action::Tunnel);
+        // Only 1 receipt recorded for the flow, not 2!
+        assert_eq!(r.receipts.len(), 1);
+
+        // Selected app outside AllowedIPs records explicit receipt.
+        let mut lan_syn = tcp(LAN, 50000, Ipv4Addr::new(192, 168, 1, 50), 9100, true, b"");
+        assert_eq!(r.outbound(&mut lan_syn, 7, 1, &mut o, now), Action::Pass);
+        let snap = r.receipts.snapshot(now);
+        assert_eq!(snap[0].reason, DecisionReason::MatchedRuleOutsideAllowedIps);
+        assert_eq!(snap[1].reason, DecisionReason::MatchedRuleTunnel);
     }
 }

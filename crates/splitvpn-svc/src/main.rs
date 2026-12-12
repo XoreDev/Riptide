@@ -10,11 +10,13 @@ use splitvpn_core::ipc::{
     self, CallerIdentity, ErrorCode, IpcRequest, IpcResponse, MAX_APPS_COUNT,
     MAX_CONFIG_TEXT_BYTES, PIPE_NAME, SERVICE_PIPE_SDDL,
 };
+use splitvpn_core::receipts;
 use splitvpn_core::rules::{self, AppRules, Settings};
 use splitvpn_core::state::{
     AutoConnectController, DataPathState, DesiredEngine, EnforcementState, HandshakeState,
     OverrideMode, ServiceState,
 };
+use splitvpn_core::vault;
 use splitvpn_core::win::{self, wfp::WfpAppBlocker, Address, Divert, WinDivertLib};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -117,12 +119,27 @@ impl ServiceRuntime {
         Some(user_dir.join("settings.toml"))
     }
 
+    fn user_vault_profile_path(&self) -> Option<PathBuf> {
+        self.user_settings_path().map(|p| p.with_file_name("profile.wg.dpapi"))
+    }
+
     fn load_user_settings(&mut self) {
         let Some(path) = self.user_settings_path() else { return };
         if path.exists() && !win::is_reparse_point(&path) {
             if let Ok(s) = Settings::load(&path) {
                 self.settings = s;
             }
+        }
+        // Load DPAPI-protected WireGuard profile from service vault (never plaintext on disk).
+        if let Some(vp) = self.user_vault_profile_path()
+            && let Ok(Some(mut bytes)) = vault::read_protected(&vp, "wg-profile")
+        {
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Ok(cfg) = WgConfig::parse(text)
+            {
+                self.cached_own = Some(cfg);
+            }
+            vault::zeroize_bytes(&mut bytes);
         }
     }
 
@@ -539,6 +556,15 @@ impl ServiceRuntime {
                     }
                     match WgConfig::parse(text) {
                         Ok(cfg) => {
+                            // Persist profile encrypted via DPAPI under service identity (zero plaintext keys on disk).
+                            if let Some(vp) = self.user_vault_profile_path() {
+                                if let Err(e) = vault::atomic_write_protected(&vp, text.as_bytes(), "wg-profile") {
+                                    return IpcResponse::Error {
+                                        code: ErrorCode::Internal,
+                                        message: format!("Failed to store profile in DPAPI vault: {e}"),
+                                    };
+                                }
+                            }
                             self.cached_own = Some(cfg);
                             self.config_name = config_name.map(|n| {
                                 PathBuf::from(n)
@@ -582,6 +608,25 @@ impl ServiceRuntime {
                 self.stop_engine();
                 self.reconcile(now);
                 IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::GetReceipts => {
+                let receipts = self.engine.as_ref().map(|e| e.receipts()).unwrap_or_default();
+                IpcResponse::Receipts { receipts }
+            }
+            IpcRequest::PreviewRule { path } => {
+                if let Err(e) = win::validate_local_exe_path(&path, caller.is_admin) {
+                    return IpcResponse::Error { code: ErrorCode::InvalidRequest, message: e.to_string() };
+                }
+                IpcResponse::RulePreview { preview: receipts::preview_rule_matches(&path) }
+            }
+            IpcRequest::ExportRedactedSupport => {
+                let bundle = serde_json::json!({
+                    "service_version": SERVICE_VERSION,
+                    "state": self.snapshot(),
+                    "receipts": self.engine.as_ref().map(|e| e.receipts()).unwrap_or_default(),
+                });
+                let raw = serde_json::to_string_pretty(&bundle).unwrap_or_default();
+                IpcResponse::SupportBundle { redacted_json: vault::redact_diagnostics(&raw) }
             }
             IpcRequest::ShutdownService => {
                 self.stop_flag.store(true, Ordering::SeqCst);

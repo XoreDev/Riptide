@@ -209,6 +209,10 @@ impl Engine {
         }
     }
 
+    pub fn receipts(&self) -> Vec<crate::receipts::DecisionReceipt> {
+        self.shared.router.lock().unwrap().receipts.snapshot(Instant::now())
+    }
+
     pub fn stop(mut self) {
         self.halt();
     }
