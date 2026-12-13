@@ -101,6 +101,9 @@ pub enum IpcRequest {
     SetAvoidHomeCountry {
         enabled: bool,
     },
+    SetShowIndividualProcesses {
+        enabled: bool,
+    },
     SelectSavedProfile {
         name: String,
     },
@@ -221,6 +224,7 @@ pub fn authorize_request(
         | IpcRequest::SetLineagePolicy { .. }
         | IpcRequest::SetVoicePriority { .. }
         | IpcRequest::SetAvoidHomeCountry { .. }
+        | IpcRequest::SetShowIndividualProcesses { .. }
         | IpcRequest::SelectSavedProfile { .. }
         | IpcRequest::DeleteSavedProfile { .. }
         | IpcRequest::ExportRedactedSupport

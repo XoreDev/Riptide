@@ -128,6 +128,8 @@ pub struct ServiceState {
     pub home_country_conflict: Option<String>,
     /// Saved WireGuard `.conf` profiles stored encrypted in the user's DPAPI vault.
     pub saved_profiles: Vec<SavedProfileSummary>,
+    /// Off by default: when true, UI ungroups apps and lists every individual process/service.
+    pub show_individual_processes: bool,
 }
 
 impl ServiceState {

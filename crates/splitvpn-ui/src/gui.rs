@@ -225,6 +225,7 @@ pub struct App {
     reveal_exit_ip: bool,
     last_titlebar_dark: Option<bool>,
     last_focused_exit_ip: Option<String>,
+    last_show_individual: bool,
     last_speed_sample: Option<(Instant, u64, u64)>,
     live_rx_bps: u64,
     live_tx_bps: u64,
@@ -266,6 +267,7 @@ impl App {
             reveal_exit_ip: false,
             last_titlebar_dark: None,
             last_focused_exit_ip: None,
+            last_show_individual: false,
             last_speed_sample: None,
             live_rx_bps: 0,
             live_tx_bps: 0,
@@ -469,6 +471,7 @@ impl App {
                     IpcRequest::SetApps { apps } => st.apps = apps,
                     IpcRequest::SetAutoConnect { enabled } => st.auto_connect_enabled = enabled,
                     IpcRequest::SetAvoidHomeCountry { enabled } => st.avoid_home_country = enabled,
+                    IpcRequest::SetShowIndividualProcesses { enabled } => st.show_individual_processes = enabled,
                     IpcRequest::SetOverride { mode } => st.override_mode = mode,
                     IpcRequest::SetConfig { use_own_config, tunnel_dns, .. } => {
                         st.use_own_config = use_own_config;
@@ -543,6 +546,10 @@ impl App {
 
     fn scan_running_apps(&mut self) {
         use sysinfo::{ProcessesToUpdate, System};
+        let show_individual = self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.show_individual_processes);
         let mut sys = System::new();
         sys.refresh_processes(ProcessesToUpdate::All, true);
         let mut raw_paths: Vec<PathBuf> = Vec::new();
@@ -552,12 +559,16 @@ impl App {
             let path = exe.to_path_buf();
             let name = p.name().to_string_lossy().into_owned();
             let key = rules::normalize(&path);
-            if apps::is_background_noise(&key, &name) || !seen.insert(key) {
+            // Always exclude SplitVPN's own processes so users cannot accidentally loop the tunnel.
+            if name.to_ascii_lowercase().starts_with("splitvpn-") {
+                continue;
+            }
+            if (!show_individual && apps::is_background_noise(&key, &name)) || !seen.insert(key) {
                 continue;
             }
             raw_paths.push(path);
         }
-        let groups = self.app_meta.group_paths(&raw_paths);
+        let groups = self.app_meta.list_paths(&raw_paths, show_individual);
         let now = Instant::now();
         self.running.update(groups, self.running_list_hovered, now);
         self.last_running_scan = Some(now);
@@ -951,6 +962,15 @@ impl eframe::App for App {
 
         self.poll_live_ip_check();
 
+        // Immediately refresh running/installed lists whenever grouping mode toggles.
+        let cur_show_ind = self.state.as_ref().is_some_and(|s| s.show_individual_processes);
+        if cur_show_ind != self.last_show_individual {
+            self.last_show_individual = cur_show_ind;
+            self.running = StableRunningList::default();
+            self.installed_scanned = false;
+            self.scan_running_apps();
+        }
+
         // Live polling: service every 2s, running apps every 1s (0 fps in demo).
         if self.demo.is_none() {
             if self.last_poll.elapsed() >= Duration::from_secs(2) {
@@ -1087,7 +1107,7 @@ impl eframe::App for App {
                         return;
                     };
 
-                    let protected_groups = self.app_meta.group_paths(&st.apps);
+                    let protected_groups = self.app_meta.list_paths(&st.apps, st.show_individual_processes);
 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Protected apps").size(14.0).strong().color(pal.text_primary));
@@ -1222,7 +1242,7 @@ impl eframe::App for App {
                         if tab_btn(ui, "Installed", self.picker_mode == PickerMode::Installed) {
                             self.picker_mode = PickerMode::Installed;
                             if !self.installed_scanned {
-                                self.installed_apps = self.app_meta.discover_installed_apps();
+                                self.installed_apps = self.app_meta.discover_installed_apps(st.show_individual_processes);
                                 self.installed_scanned = true;
                             }
                         }
@@ -1404,7 +1424,7 @@ impl App {
         let v = st.tray_visual();
         let vc = status_color(v, pal);
         let loc = self.active_location(&st);
-        let grouped_app_count = self.app_meta.group_paths(&st.apps).len();
+        let grouped_app_count = self.app_meta.list_paths(&st.apps, st.show_individual_processes).len();
         let is_active_tunnel = matches!(
             v,
             TrayVisualState::Protected | TrayVisualState::Connecting | TrayVisualState::Blocked
@@ -1933,6 +1953,23 @@ impl App {
                             );
                         });
                     });
+                    ui.add_space(12.0);
+
+                    // Show Individual Processes & Services (OFF by default)
+                    ui.horizontal(|ui| {
+                        let mut indiv = st.show_individual_processes;
+                        if widgets::toggle_switch(ui, &mut indiv, pal).clicked() {
+                            self.send(IpcRequest::SetShowIndividualProcesses { enabled: indiv });
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Show Individual Processes & Services").strong().color(pal.text_primary));
+                            ui.label(
+                                RichText::new("Off by default. Turn on to ungroup apps and show every individual executable and Windows background service separately (for example, Medal.exe and MedalEncoder.exe as separate entries).")
+                                    .small()
+                                    .color(pal.text_secondary),
+                            );
+                        });
+                    });
                 });
 
             ui.add_space(12.0);
@@ -1975,7 +2012,7 @@ impl App {
             ui.add_space(12.0);
 
             // 4. Keep Voice Calls Smooth card
-            let protected_groups = self.app_meta.group_paths(&st.apps);
+            let protected_groups = self.app_meta.list_paths(&st.apps, st.show_individual_processes);
             if !protected_groups.is_empty() {
                 egui::Frame::new()
                     .fill(pal.surface)
@@ -2483,6 +2520,7 @@ impl App {
                     ("Toggle Auto-Connect", "autoconnect"),
                     ("Toggle Avoid My Country", "avoid_country"),
                     ("Toggle Protect Website Lookups (DNS)", "dns"),
+                    ("Toggle Show Individual Processes & Services", "individual_procs"),
                     ("Switch Theme (Dark / Light / High Contrast)", "theme"),
                     ("Open Tools & Status", "tools"),
                     ("Open Settings", "settings"),
@@ -2538,6 +2576,13 @@ impl App {
                                     config_text: None,
                                     tunnel_dns: !s.tunnel_dns,
                                     warp_tos_accepted: true,
+                                });
+                            }
+                        }
+                        "individual_procs" => {
+                            if let Some(s) = &st {
+                                self.send(IpcRequest::SetShowIndividualProcesses {
+                                    enabled: !s.show_individual_processes,
                                 });
                             }
                         }

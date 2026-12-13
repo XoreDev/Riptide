@@ -812,6 +812,7 @@ impl ServiceRuntime {
             avoid_home_country: self.settings.avoid_home_country,
             home_country_conflict: self.home_country_conflict.clone(),
             saved_profiles: self.saved_profile_summaries(),
+            show_individual_processes: self.settings.show_individual_processes,
         }
     }
 
@@ -1088,6 +1089,11 @@ impl ServiceRuntime {
                 self.save_user_settings();
                 self.evaluate_home_country_policy();
                 self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetShowIndividualProcesses { enabled } => {
+                self.settings.show_individual_processes = enabled;
+                self.save_user_settings();
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::SelectSavedProfile { name } => {

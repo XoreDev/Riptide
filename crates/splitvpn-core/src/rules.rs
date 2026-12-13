@@ -32,6 +32,9 @@ pub struct Settings {
     /// Avoid connecting to VPN servers located in the user's home country.
     #[serde(default)]
     pub avoid_home_country: bool,
+    /// Off by default: when true, ungroup apps and show every individual process/service.
+    #[serde(default)]
+    pub show_individual_processes: bool,
 }
 
 fn yes() -> bool {

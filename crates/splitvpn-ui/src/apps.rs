@@ -46,6 +46,73 @@ impl AppMetaCache {
         self.cache.entry(key).or_insert_with(|| read_pe_meta(path))
     }
 
+    /// Return either smart-grouped apps (`show_individual = false`, default) or
+    /// every distinct executable individually (`show_individual = true`).
+    pub fn list_paths(&mut self, paths: &[PathBuf], show_individual: bool) -> Vec<AppGroup> {
+        if show_individual {
+            self.ungrouped_paths(paths)
+        } else {
+            self.group_paths(paths)
+        }
+    }
+
+    /// Return one entry per distinct executable path without grouping or hiding
+    /// helper services. Duplicate filenames across different folders include
+    /// their parent folder name for clarity (e.g. `node.exe (nodejs)`).
+    pub fn ungrouped_paths(&self, paths: &[PathBuf]) -> Vec<AppGroup> {
+        let mut unique: Vec<(PathBuf, String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+
+        for path in paths {
+            let rk = rules::normalize(path);
+            if !seen.insert(rk.clone()) {
+                continue;
+            }
+            let fname = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            *name_counts.entry(fname.to_ascii_lowercase()).or_insert(0) += 1;
+            unique.push((path.clone(), rk, fname));
+        }
+
+        let mut out: Vec<AppGroup> = unique
+            .into_iter()
+            .map(|(path, rk, fname)| {
+                let display_name = if name_counts.get(&fname.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
+                    let parent = path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if parent.is_empty() {
+                        fname
+                    } else {
+                        format!("{fname} ({parent})")
+                    }
+                } else {
+                    fname
+                };
+                AppGroup {
+                    group_key: format!("indiv:{rk}"),
+                    display_name,
+                    primary_path: path.clone(),
+                    paths: vec![path],
+                    rule_keys: vec![rk],
+                }
+            })
+            .collect();
+
+        out.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.group_key.cmp(&b.group_key))
+        });
+        out
+    }
+
     /// Group a flat list of executable paths (from running processes or saved
     /// protected app rules) into clean, deduplicated logical `AppGroup`s.
     pub fn group_paths(&mut self, paths: &[PathBuf]) -> Vec<AppGroup> {
@@ -96,7 +163,7 @@ impl AppMetaCache {
 
     /// Fast shallow scan of common Windows desktop install directories so users
     /// can add apps BEFORE opening them (ideal for Auto-Connect).
-    pub fn discover_installed_apps(&mut self) -> Vec<AppGroup> {
+    pub fn discover_installed_apps(&mut self, show_individual: bool) -> Vec<AppGroup> {
         let mut found: Vec<PathBuf> = Vec::new();
         let mut roots: Vec<PathBuf> = Vec::new();
         if let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
@@ -162,7 +229,7 @@ impl AppMetaCache {
                 }
             }
         }
-        self.group_paths(&found)
+        self.list_paths(&found, show_individual)
     }
 }
 
@@ -831,5 +898,30 @@ mod tests {
             "MicrosoftStartFeedProvider.exe"
         ));
         assert!(!is_background_noise(r"c:\apps\discord\discord.exe", "Discord.exe"));
+    }
+
+    #[test]
+    fn ungrouped_paths_keeps_every_service_and_disambiguates_duplicate_names() {
+        let mut cache = AppMetaCache::default();
+        let paths = vec![
+            PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+            PathBuf::from(r"C:\Users\User\AppData\Local\nvm\v22.14.0\node.exe"),
+            PathBuf::from(r"C:\Users\User\AppData\Local\Programs\Antigravity\Antigravity.exe"),
+            PathBuf::from(r"C:\Users\User\AppData\Local\Programs\Antigravity\resources\bin\language_server.exe"),
+            PathBuf::from(r"C:\Users\User\AppData\Local\Medal\app-4.2\Medal.exe"),
+            PathBuf::from(r"C:\Users\User\AppData\Local\Medal\app-4.2\MedalEncoder.exe"),
+        ];
+        let grouped = cache.list_paths(&paths, false);
+        assert_eq!(grouped.len(), 3);
+
+        let indiv = cache.list_paths(&paths, true);
+        assert_eq!(indiv.len(), 6);
+        let names: Vec<&str> = indiv.iter().map(|g| g.display_name.as_str()).collect();
+        assert!(names.contains(&"Antigravity.exe"));
+        assert!(names.contains(&"language_server.exe"));
+        assert!(names.contains(&"Medal.exe"));
+        assert!(names.contains(&"MedalEncoder.exe"));
+        assert!(names.contains(&"node.exe (nodejs)"));
+        assert!(names.contains(&"node.exe (v22.14.0)"));
     }
 }
