@@ -13,6 +13,7 @@
 use crate::apps::{self, AppGroup, AppMetaCache};
 use crate::globe::{self, ExitLocation, GeoPoint, GlobeView, RouteArc};
 use crate::icons::IconCache;
+use crate::startup;
 use crate::theme::{self, AccentPreset, Palette, ThemeMode};
 use crate::widgets::{self, NavIcon};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
@@ -472,6 +473,10 @@ impl App {
                     IpcRequest::SetAutoConnect { enabled } => st.auto_connect_enabled = enabled,
                     IpcRequest::SetAvoidHomeCountry { enabled } => st.avoid_home_country = enabled,
                     IpcRequest::SetShowIndividualProcesses { enabled } => st.show_individual_processes = enabled,
+                    IpcRequest::SetStartupOptions { run_on_startup, start_minimized } => {
+                        st.run_on_startup = run_on_startup;
+                        st.start_minimized = start_minimized;
+                    }
                     IpcRequest::SetOverride { mode } => st.override_mode = mode,
                     IpcRequest::SetConfig { use_own_config, tunnel_dns, .. } => {
                         st.use_own_config = use_own_config;
@@ -779,6 +784,15 @@ impl App {
         };
         launch_elevated_service_install(&svc_exe);
         self.quick_hint = Some("Requested administrator approval to start SplitVPN service. Click Retry in a second.".into());
+    }
+
+    fn apply_startup_options(&mut self, run_on_startup: bool, start_minimized: bool) {
+        if self.demo.is_none()
+            && let Err(e) = startup::sync_windows_startup(run_on_startup, start_minimized)
+        {
+            self.service_error = Some(e);
+        }
+        self.send(IpcRequest::SetStartupOptions { run_on_startup, start_minimized });
     }
 
     fn import_conf_dialog(&mut self, st: &ServiceState) {
@@ -1992,7 +2006,51 @@ impl App {
 
             ui.add_space(12.0);
 
-            // 3. Appearance & Accent Color card
+            // 3. Startup & System Tray card
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.hairline))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Startup & System Tray").size(15.0).strong().color(pal.text_primary));
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        let mut on_boot = st.run_on_startup;
+                        if widgets::toggle_switch(ui, &mut on_boot, pal).clicked() {
+                            self.apply_startup_options(on_boot, st.start_minimized);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Run on Windows startup").strong().color(pal.text_primary));
+                            ui.label(
+                                RichText::new("Automatically start SplitVPN when you sign in to Windows (saved in your Windows startup apps).")
+                                    .small()
+                                    .color(pal.text_secondary),
+                            );
+                        });
+                    });
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        let mut minimized = st.start_minimized;
+                        if widgets::toggle_switch(ui, &mut minimized, pal).clicked() {
+                            self.apply_startup_options(st.run_on_startup, minimized);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Start minimized to system tray").strong().color(pal.text_primary));
+                            ui.label(
+                                RichText::new("Start quietly in the taskbar tray (0 GPU, under 5 MB RAM) without opening the main window until you click the tray icon.")
+                                    .small()
+                                    .color(pal.text_secondary),
+                            );
+                        });
+                    });
+                });
+
+            ui.add_space(12.0);
+
+            // 4. Appearance & Accent Color card
             egui::Frame::new()
                 .fill(pal.surface)
                 .stroke(Stroke::new(1.0, pal.hairline))
@@ -2539,6 +2597,8 @@ impl App {
                     ("Toggle Avoid My Country", "avoid_country"),
                     ("Toggle Protect Website Lookups (DNS)", "dns"),
                     ("Toggle Show Individual Processes & Services", "individual_procs"),
+                    ("Toggle Run on Windows Startup", "run_on_startup"),
+                    ("Toggle Start Minimized to Tray", "start_minimized"),
                     ("Switch Theme (Dark / Light / High Contrast)", "theme"),
                     ("Open Tools & Status", "tools"),
                     ("Open Settings", "settings"),
@@ -2602,6 +2662,16 @@ impl App {
                                 self.send(IpcRequest::SetShowIndividualProcesses {
                                     enabled: !s.show_individual_processes,
                                 });
+                            }
+                        }
+                        "run_on_startup" => {
+                            if let Some(s) = &st {
+                                self.apply_startup_options(!s.run_on_startup, s.start_minimized);
+                            }
+                        }
+                        "start_minimized" => {
+                            if let Some(s) = &st {
+                                self.apply_startup_options(s.run_on_startup, !s.start_minimized);
                             }
                         }
                         "theme" => self.theme_mode = self.theme_mode.next(),

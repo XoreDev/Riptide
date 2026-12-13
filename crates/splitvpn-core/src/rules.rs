@@ -35,6 +35,12 @@ pub struct Settings {
     /// Off by default: when true, ungroup apps and show every individual process/service.
     #[serde(default)]
     pub show_individual_processes: bool,
+    /// Start SplitVPN automatically when signing in to Windows (synced to HKCU Run).
+    #[serde(default)]
+    pub run_on_startup: bool,
+    /// When starting on Windows login, stay minimized in the system tray (0 GPU).
+    #[serde(default)]
+    pub start_minimized: bool,
 }
 
 fn yes() -> bool {

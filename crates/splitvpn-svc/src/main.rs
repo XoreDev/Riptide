@@ -813,6 +813,8 @@ impl ServiceRuntime {
             home_country_conflict: self.home_country_conflict.clone(),
             saved_profiles: self.saved_profile_summaries(),
             show_individual_processes: self.settings.show_individual_processes,
+            run_on_startup: self.settings.run_on_startup,
+            start_minimized: self.settings.start_minimized,
         }
     }
 
@@ -1093,6 +1095,12 @@ impl ServiceRuntime {
             }
             IpcRequest::SetShowIndividualProcesses { enabled } => {
                 self.settings.show_individual_processes = enabled;
+                self.save_user_settings();
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetStartupOptions { run_on_startup, start_minimized } => {
+                self.settings.run_on_startup = run_on_startup;
+                self.settings.start_minimized = start_minimized;
                 self.save_user_settings();
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }

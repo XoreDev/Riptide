@@ -120,7 +120,50 @@ fn refresh_tray(tray: &TrayIcon, status_item: &MenuItem, last_visual: &mut Optio
     }
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+    fn CloseHandle(h: *mut c_void) -> i32;
+}
+
+struct TrayMutexGuard(*mut c_void);
+impl Drop for TrayMutexGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn acquire_tray_single_instance() -> Option<TrayMutexGuard> {
+    use std::os::windows::ffi::OsStrExt;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    let name: Vec<u16> = std::ffi::OsStr::new("Local\\SplitVPN-Tray-SingleInstance-v1")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    if h.is_null() {
+        return None;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+        unsafe { CloseHandle(h) };
+        return None;
+    }
+    Some(TrayMutexGuard(h))
+}
+
 fn main() -> anyhow::Result<()> {
+    let open_ui_on_start = std::env::args().any(|a| a == "--open-ui");
+    let Some(_single) = acquire_tray_single_instance() else {
+        if open_ui_on_start {
+            spawn_ui();
+        }
+        return Ok(());
+    };
+    if open_ui_on_start {
+        spawn_ui();
+    }
     let menu = Menu::new();
     let status_item = MenuItem::new("SplitVPN: Checking service...", false, None);
     let open_item = MenuItem::new("Open SplitVPN", true, None);

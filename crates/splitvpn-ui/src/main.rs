@@ -10,6 +10,7 @@ mod apps;
 mod globe;
 mod gui;
 mod icons;
+mod startup;
 mod theme;
 mod widgets;
 mod world_map;
@@ -99,6 +100,12 @@ pub fn sync_native_titlebar_theme(dark: bool) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--minimized") {
+        if let Some(tray) = startup::sibling_tray_exe() {
+            let _ = std::process::Command::new(tray).spawn();
+        }
+        return;
+    }
     let mut demo: Option<gui::DemoScenario> = None;
     let mut initial_theme = theme::ThemeMode::Dark;
     let mut zoom: f32 = 1.0;

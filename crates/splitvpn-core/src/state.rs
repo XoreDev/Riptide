@@ -130,6 +130,10 @@ pub struct ServiceState {
     pub saved_profiles: Vec<SavedProfileSummary>,
     /// Off by default: when true, UI ungroups apps and lists every individual process/service.
     pub show_individual_processes: bool,
+    /// Start SplitVPN automatically on Windows login.
+    pub run_on_startup: bool,
+    /// Launch quietly in the system tray without opening the desktop window.
+    pub start_minimized: bool,
 }
 
 impl ServiceState {

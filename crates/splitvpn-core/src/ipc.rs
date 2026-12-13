@@ -104,6 +104,10 @@ pub enum IpcRequest {
     SetShowIndividualProcesses {
         enabled: bool,
     },
+    SetStartupOptions {
+        run_on_startup: bool,
+        start_minimized: bool,
+    },
     SelectSavedProfile {
         name: String,
     },
@@ -225,6 +229,7 @@ pub fn authorize_request(
         | IpcRequest::SetVoicePriority { .. }
         | IpcRequest::SetAvoidHomeCountry { .. }
         | IpcRequest::SetShowIndividualProcesses { .. }
+        | IpcRequest::SetStartupOptions { .. }
         | IpcRequest::SelectSavedProfile { .. }
         | IpcRequest::DeleteSavedProfile { .. }
         | IpcRequest::ExportRedactedSupport
