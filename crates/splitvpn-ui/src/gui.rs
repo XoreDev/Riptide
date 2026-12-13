@@ -1653,7 +1653,7 @@ impl App {
         ui.add_space(12.0);
 
         // ---- Full-Height Scroll-Isolated Natural Earth Globe
-        let dock_wide = ui.available_width() >= 660.0;
+        let dock_wide = ui.available_width() >= if st.avoid_home_country { 660.0 } else { 530.0 };
         let dock_reserved_h = if dock_wide { 74.0 } else { 112.0 };
         let globe_h = (ui.available_height() - dock_reserved_h).max(200.0);
         let routes = self.routes_for_globe(&st);
@@ -1706,38 +1706,56 @@ impl App {
                         }
                     }
 
-                    ui.add_space(10.0);
-
-                    let home_label = st
-                        .verified_origin
-                        .as_ref()
-                        .map(|o| format!("{} ({})", o.country_name, o.country_code))
-                        .unwrap_or_else(|| "your home country".into());
-                    let avoid_tip = format!(
-                        "Skip VPN servers located in {home_label}. Automatically switches to a saved foreign .conf server or alerts you if Free WARP routes locally."
-                    );
-                    let mut avoid = st.avoid_home_country;
-                    if widgets::toggle_switch(ui, &mut avoid, pal).clicked() {
-                        self.send(IpcRequest::SetAvoidHomeCountry { enabled: avoid });
+                    // Show "Avoid my country" on Home only after the user enables it in Settings.
+                    if st.avoid_home_country {
+                        ui.add_space(10.0);
+                        let home_label = st
+                            .verified_origin
+                            .as_ref()
+                            .map(|o| format!("{} ({})", o.country_name, o.country_code))
+                            .unwrap_or_else(|| "your home country".into());
+                        let avoid_tip = format!(
+                            "Skip VPN servers located in {home_label}. Automatically switches to a saved foreign .conf server or alerts you if Free WARP routes locally."
+                        );
+                        let mut avoid = st.avoid_home_country;
+                        if widgets::toggle_switch(ui, &mut avoid, pal).clicked() {
+                            self.send(IpcRequest::SetAvoidHomeCountry { enabled: avoid });
+                        }
+                        ui.label(RichText::new("Avoid my country").size(13.0).color(pal.text_primary))
+                            .on_hover_text(avoid_tip);
                     }
-                    ui.label(RichText::new("Avoid my country").size(13.0).color(pal.text_primary))
-                        .on_hover_text(avoid_tip);
-
-                    ui.add_space(10.0);
 
                     let dns_tip = "Optional: sends website address lookups (DNS) through the VPN so your internet provider cannot see which sites you visit.";
-                    let mut dns = st.tunnel_dns;
-                    if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
-                        self.send(IpcRequest::SetConfig {
-                            use_own_config: st.use_own_config,
-                            config_name: st.config_name.clone(),
-                            config_text: None,
-                            tunnel_dns: dns,
-                            warp_tos_accepted: true,
+                    if dock_wide && !st.avoid_home_country {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
+                                .on_hover_text(dns_tip);
+                            let mut dns = st.tunnel_dns;
+                            if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
+                                self.send(IpcRequest::SetConfig {
+                                    use_own_config: st.use_own_config,
+                                    config_name: st.config_name.clone(),
+                                    config_text: None,
+                                    tunnel_dns: dns,
+                                    warp_tos_accepted: true,
+                                });
+                            }
                         });
+                    } else {
+                        ui.add_space(10.0);
+                        let mut dns = st.tunnel_dns;
+                        if widgets::toggle_switch(ui, &mut dns, pal).clicked() {
+                            self.send(IpcRequest::SetConfig {
+                                use_own_config: st.use_own_config,
+                                config_name: st.config_name.clone(),
+                                config_text: None,
+                                tunnel_dns: dns,
+                                warp_tos_accepted: true,
+                            });
+                        }
+                        ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
+                            .on_hover_text(dns_tip);
                     }
-                    ui.label(RichText::new("Protect DNS").size(13.0).color(pal.text_secondary))
-                        .on_hover_text(dns_tip);
                 });
             });
     }
