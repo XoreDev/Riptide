@@ -1,12 +1,18 @@
-# SplitVPN
+<p align="center">
+  <img src="assets/riptide-logo.png" width="96" height="96" alt="Riptide logo" />
+</p>
 
-**Fast, private, per-app split-tunnel WireGuard VPN for Windows 11.**
+<h1 align="center">Riptide</h1>
+
+<p align="center">
+  <strong>Fast, private, per-app split-tunnel WireGuard VPN for Windows 11.</strong>
+</p>
 
 Pick the apps you want protected, click **Quick Connect**, and every other app (games, local tools, background updates) stays on your normal direct internet with zero added latency. No virtual network adapter, no routing-table changes, no account required, and `0 MB` GPU usage when closed to the system tray.
 
-![SplitVPN Dark Mode Home](docs/screenshots/home-dark.png)
+![Riptide Dark Mode Home](docs/screenshots/home-dark.png)
 
-![SplitVPN Light Mode Multi-Exit](docs/screenshots/multiexit-light.png)
+![Riptide Light Mode Multi-Exit](docs/screenshots/multiexit-light.png)
 
 ---
 
@@ -21,26 +27,26 @@ Pick the apps you want protected, click **Quick Connect**, and every other app (
 - **True Dual-Stack IPv6 & Smart LAN Bypass:** Tunnels IPv6 natively when your WireGuard profile supplies an IPv6 address and `::/0`, and fail-closed blocks IPv6 otherwise. Keeps RFC1918 LAN, printers, NAS, Chromecast, and mDNS reachable by default.
 - **Built-In Local DNS Protection, Ad/Tracker Blocker & Domain Bypass:** Standard-user-safe Per-App DNS Protection (on by default), optional local zero-latency `NXDOMAIN` blocking for malware/ads/trackers (`< 0.1 ms`), and domain bypass rules (`bank.com, *.local`).
 - **Interactive Natural Earth 110m 3D Globe:** Drag to rotate, scroll-isolated zoom (`1.0x` to `2.8x`), clickable saved-server pins, verified exit city/datacenter readout, and `Avoid My Country` protection.
-- **Native Windows 11 UI, `< 5 MB` Tray & Scriptable CLI:** Persisted Dark, Light, and High-Contrast themes with 5 WCAG-checked accent presets, native DWM titlebar sync, `Ctrl+K` quick palette, 5-Point Split Health Check, non-blocking tray indicator, and `splitvpn-ctl.exe` for scripts and Stream Deck hotkeys.
+- **Native Windows 11 UI, `< 5 MB` Tray & Scriptable CLI:** Persisted Dark, Light, and High-Contrast themes with 5 WCAG-checked accent presets, native DWM titlebar sync, `Ctrl+K` quick palette, 5-Point Split Health Check, non-blocking tray indicator, and `riptide-ctl.exe` for scripts and Stream Deck hotkeys.
 
 ---
 
 ## Quick Start
 
-1. **Install:** Run `SplitVPN-0.2.0-x64-Setup.exe` (or run `splitvpn-svc.exe --install` once from an administrator terminal, then launch `splitvpn-ui.exe`).
+1. **Install:** Run `Riptide-0.2.0-x64-Setup.exe` (or run `riptide-svc.exe --install` once from an administrator terminal, then launch `riptide-ui.exe`).
 2. **Pick apps:** Click `+ Add` next to any running or installed app in the left sidebar (or click `Include` to flip to `Exclude` mode).
-3. **Connect:** Click **Quick Connect**. SplitVPN connects via your fastest Cloudflare WARP edge automatically, or switches to any WireGuard `.conf` profile you import in **Settings**.
+3. **Connect:** Click **Quick Connect**. Riptide connects via your fastest Cloudflare WARP edge automatically, or switches to any WireGuard `.conf` profile you import in **Settings**.
 
-### Scriptable CLI (`splitvpn-ctl.exe`)
+### Scriptable CLI (`riptide-ctl.exe`)
 
 ```powershell
-splitvpn-ctl status --json
-splitvpn-ctl connect
-splitvpn-ctl mode exclude
-splitvpn-ctl dns-filter ads
-splitvpn-ctl apps add "C:\Program Files\Mozilla Firefox\firefox.exe"
-splitvpn-ctl apps exit "C:\Program Files\Mozilla Firefox\firefox.exe" proton-nl.conf
-splitvpn-ctl profile use proton-de.conf
+riptide-ctl status --json
+riptide-ctl connect
+riptide-ctl mode exclude
+riptide-ctl dns-filter ads
+riptide-ctl apps add "C:\Program Files\Mozilla Firefox\firefox.exe"
+riptide-ctl apps exit "C:\Program Files\Mozilla Firefox\firefox.exe" proton-nl.conf
+riptide-ctl profile use proton-de.conf
 ```
 
 ---
@@ -49,8 +55,8 @@ splitvpn-ctl profile use proton-de.conf
 
 See [DESIGN.md](DESIGN.md) for the full technical architecture.
 
-- **Zero UAC prompts after install:** `splitvpn-svc.exe` runs as a hardened Windows Service (`LocalSystem`); `splitvpn-tray.exe`, `splitvpn-ui.exe`, and `splitvpn-ctl.exe` run unprivileged under your user account.
-- **Hardened local-only IPC:** Named pipe `\\.\pipe\splitvpn-ctl-v1` enforces `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, a protected SDDL DACL + Medium IL SACL, and per-SID interactive session ownership.
+- **Zero UAC prompts after install:** `riptide-svc.exe` runs as a hardened Windows Service (`LocalSystem`); `riptide-tray.exe`, `riptide-ui.exe`, and `riptide-ctl.exe` run unprivileged under your user account.
+- **Hardened local-only IPC:** Named pipe `\\.\pipe\riptide-ctl-v1` enforces `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, a protected SDDL DACL + Medium IL SACL, and per-SID interactive session ownership.
 - **Fail-closed WFP idle guard:** Selected apps are blocked at Windows Filtering Platform (`ALE_AUTH_CONNECT_V4/V6`) while idle or reconnecting using a dynamic session (`FWPM_SESSION_FLAG_DYNAMIC`) that Windows removes automatically if the service exits.
 - **DPAPI secret vault + RAM zeroization:** WireGuard `.conf` profiles and WARP credentials are encrypted at rest with Windows DPAPI (`profile.wg.dpapi`, `warp-account.dpapi`), and `WgConfig` zeroizes private/preshared keys in memory on drop.
 - **Pinned driver verification:** `WinDivert.dll` and `WinDivert64.sys` (v2.2.2) are verified against pinned SHA-256 hashes before `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32`.
@@ -76,10 +82,10 @@ Place official [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases/t
 
 ## Terms of Service & Licenses
 
-SplitVPN is licensed under the [MIT License](LICENSE).
+Riptide is licensed under the [MIT License](LICENSE).
 
-By installing, launching, or using SplitVPN, you agree to the following terms:
+By installing, launching, or using Riptide, you agree to the following terms:
 
-- **Cloudflare WARP Terms of Service:** When using SplitVPN's built-in automatic personal Cloudflare WARP mode, SplitVPN registers a free personal WARP WireGuard keypair on your device and connects to Cloudflare's WARP network. Your use of Cloudflare WARP is subject to Cloudflare's Terms of Service (https://www.cloudflare.com/application/terms/) and Privacy Policy (https://www.cloudflare.com/privacypolicy/). If you do not agree to Cloudflare's terms, do not use automatic WARP mode; import your own WireGuard `.conf` profile instead.
+- **Cloudflare WARP Terms of Service:** When using Riptide's built-in automatic personal Cloudflare WARP mode, Riptide registers a free personal WARP WireGuard keypair on your device and connects to Cloudflare's WARP network. Your use of Cloudflare WARP is subject to Cloudflare's Terms of Service (https://www.cloudflare.com/application/terms/) and Privacy Policy (https://www.cloudflare.com/privacypolicy/). If you do not agree to Cloudflare's terms, do not use automatic WARP mode; import your own WireGuard `.conf` profile instead.
 - **Custom WireGuard Profiles:** When you import custom `.conf` profiles (such as Proton VPN, Mullvad, IVPN, or a self-hosted WireGuard/AmneziaWG server), your traffic is governed solely by your chosen provider's terms.
-- **Third-Party Software:** SplitVPN dynamically loads WinDivert 2.2.2 (LGPLv3 / GPLv2) with pinned SHA-256 verification. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices, hashes, and relinking rights.
+- **Third-Party Software:** Riptide dynamically loads WinDivert 2.2.2 (LGPLv3 / GPLv2) with pinned SHA-256 verification. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices, hashes, and relinking rights.

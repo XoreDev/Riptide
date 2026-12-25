@@ -1,4 +1,4 @@
-name: SplitVPN CI & $0 Signed Release
+name: Riptide CI & $0 Signed Release
 
 on:
   push:
@@ -74,11 +74,11 @@ jobs:
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           New-Item -ItemType Directory -Force -Path dist\unsigned | Out-Null
-          iscc "/DAppVersion=$env:APP_VERSION" "/Odist\unsigned" packaging\splitvpn.iss
-          Copy-Item target\release\splitvpn-svc.exe dist\unsigned\ -Force
-          Copy-Item target\release\splitvpn-tray.exe dist\unsigned\ -Force
-          Copy-Item target\release\splitvpn-ui.exe dist\unsigned\ -Force
-          Copy-Item target\release\splitvpn-ctl.exe dist\unsigned\ -Force
+          iscc "/DAppVersion=$env:APP_VERSION" "/Odist\unsigned" packaging\riptide.iss
+          Copy-Item target\release\riptide-svc.exe dist\unsigned\ -Force
+          Copy-Item target\release\riptide-tray.exe dist\unsigned\ -Force
+          Copy-Item target\release\riptide-ui.exe dist\unsigned\ -Force
+          Copy-Item target\release\riptide-ctl.exe dist\unsigned\ -Force
           Copy-Item THIRD_PARTY_NOTICES.md dist\unsigned\THIRD_PARTY_NOTICES.md -Force
           Copy-Item LICENSE dist\unsigned\LICENSE -Force
 
@@ -86,7 +86,7 @@ jobs:
         id: upload-unsigned
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: splitvpn-unsigned-x64
+          name: riptide-unsigned-x64
           path: dist/unsigned/
 
   # Isolated signing job: zero cargo execution, protected GitHub Environment,
@@ -105,7 +105,7 @@ jobs:
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: splitvpn
+          project-slug: riptide
           signing-policy-slug: release-signing
           artifact-configuration-slug: installer
           github-artifact-id: ${{ needs.build-and-test.outputs.artifact_id }}
@@ -131,7 +131,7 @@ jobs:
       - name: Upload verified signed release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: splitvpn-signed-x64
+          name: riptide-signed-x64
           path: dist/signed/
 
       - name: Publish signed binaries and SHA256SUMS to GitHub Release
@@ -142,7 +142,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $files = @(Get-ChildItem dist\signed\*.exe | ForEach-Object { $_.FullName }) + @((Resolve-Path dist\signed\SHA256SUMS.txt).Path)
-          gh release create $env:TAG_NAME @files --repo $env:GH_REPO --title "SplitVPN $env:TAG_NAME (Signed)" --generate-notes --latest
+          gh release create $env:TAG_NAME @files --repo $env:GH_REPO --title "Riptide $env:TAG_NAME (Signed)" --generate-notes --latest
 
   # Pre-SignPath unsigned release publisher (runs ONLY while SIGNPATH_ENABLED != 'true'
   # so an initial public release exists in the exact installer format SignPath reviews).
@@ -157,7 +157,7 @@ jobs:
       - name: Download unsigned build artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: splitvpn-unsigned-x64
+          name: riptide-unsigned-x64
           path: dist/unsigned
 
       - name: Generate SHA256SUMS.txt and publish GitHub Pre-Release
@@ -177,4 +177,4 @@ jobs:
             (Resolve-Path dist\unsigned\THIRD_PARTY_NOTICES.md).Path,
             (Resolve-Path dist\unsigned\LICENSE).Path
           )
-          gh release create $env:TAG_NAME @files --repo $env:GH_REPO --title "SplitVPN $env:TAG_NAME (Pre-Release, Unsigned)" --prerelease --notes "Initial public pre-release built on GitHub Actions while SignPath Foundation open-source code signing approval is pending. Verify downloads against SHA256SUMS.txt or build from source."
+          gh release create $env:TAG_NAME @files --repo $env:GH_REPO --title "Riptide $env:TAG_NAME (Pre-Release, Unsigned)" --prerelease --notes "Initial public pre-release built on GitHub Actions while SignPath Foundation open-source code signing approval is pending. Verify downloads against SHA256SUMS.txt or build from source."

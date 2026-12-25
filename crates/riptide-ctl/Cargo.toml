@@ -1,0 +1,9 @@
+[package]
+name = "riptide-ctl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+serde_json = "1.0.157"
+riptide-core = { path = "../riptide-core" }

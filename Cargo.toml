@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/splitvpn-core",
-    "crates/splitvpn-ctl",
-    "crates/splitvpn-svc",
-    "crates/splitvpn-tray",
-    "crates/splitvpn-ui",
+    "crates/riptide-core",
+    "crates/riptide-ctl",
+    "crates/riptide-svc",
+    "crates/riptide-tray",
+    "crates/riptide-ui",
 ]
 
 [workspace.package]

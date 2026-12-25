@@ -1,0 +1,11 @@
+[package]
+name = "riptide-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+eframe = "0.35"
+rfd = "0.18.0"
+riptide-core = { path = "../riptide-core" }
+sysinfo = "0.38.4"

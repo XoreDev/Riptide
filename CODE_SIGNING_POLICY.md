@@ -4,15 +4,15 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 ## Scope of Signed Binaries
 
-Official tagged releases (`v*`) built exclusively on GitHub-hosted Windows runners (`windows-latest`) submit the following SplitVPN-authored executables to SignPath Foundation for Authenticode signing:
+Official tagged releases (`v*`) built exclusively on GitHub-hosted Windows runners (`windows-latest`) submit the following Riptide-authored executables to SignPath Foundation for Authenticode signing:
 
-- `SplitVPN-<version>-x64-Setup.exe` (Inno Setup installer)
-- `splitvpn-svc.exe` (Windows background service)
-- `splitvpn-ui.exe` (Desktop interface)
-- `splitvpn-tray.exe` (System tray indicator)
-- `splitvpn-ctl.exe` (Local CLI)
+- `Riptide-<version>-x64-Setup.exe` (Inno Setup installer)
+- `riptide-svc.exe` (Windows background service)
+- `riptide-ui.exe` (Desktop interface)
+- `riptide-tray.exe` (System tray indicator)
+- `riptide-ctl.exe` (Local CLI)
 
-Third-party upstream binaries (`WinDivert.dll` and `WinDivert64.sys` v2.2.2) are verified against pinned SHA-256 checksums before packaging, retain their original upstream digital signatures, and are never re-signed by SplitVPN.
+Third-party upstream binaries (`WinDivert.dll` and `WinDivert64.sys` v2.2.2) are verified against pinned SHA-256 checksums before packaging, retain their original upstream digital signatures, and are never re-signed by Riptide.
 
 ## Build Integrity & Verification
 
@@ -22,7 +22,7 @@ Third-party upstream binaries (`WinDivert.dll` and `WinDivert64.sys` v2.2.2) are
 
 ## Privacy & Telemetry
 
-SplitVPN collects zero telemetry, zero crash analytics, and zero usage metrics. All routing logs, Call Quality charts, and 3D globe rendering run locally on the user's machine. Optional network calls occur only when the user connects a VPN tunnel, enables Cloudflare WARP registration, or explicitly clicks **Run 5-Point Health Check**.
+Riptide collects zero telemetry, zero crash analytics, and zero usage metrics. All routing logs, Call Quality charts, and 3D globe rendering run locally on the user's machine. Optional network calls occur only when the user connects a VPN tunnel, enables Cloudflare WARP registration, or explicitly clicks **Run 5-Point Health Check**.
 
 ## Roles & Accountability
 

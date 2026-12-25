@@ -1,9 +1,0 @@
-[package]
-name = "splitvpn-tray"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-anyhow = "1.0.105"
-splitvpn-core = { path = "../splitvpn-core" }
-tray-icon = "0.28"
