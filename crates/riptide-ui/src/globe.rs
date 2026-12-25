@@ -970,6 +970,7 @@ pub fn resolve_exit_location(
 }
 
 /// Offline coarse endpoint-prefix geolocation lookup; returns `None` when unmapped.
+#[cfg(test)]
 pub fn coarse_exit_for_endpoint(endpoint: &str) -> Option<GeoPoint> {
     resolve_exit_location(Some(endpoint), true, None).to_geo_point()
 }

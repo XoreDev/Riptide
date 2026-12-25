@@ -365,8 +365,8 @@ impl App {
                         blocked: false,
                     },
                     ExitSummary {
-                        name: "Singapore".into(),
-                        endpoint: "103.107.196.4:51820".into(),
+                        name: "US (New York, NY)".into(),
+                        endpoint: "203.0.113.20:51820".into(),
                         tunnel_ip: "10.65.2.9".into(),
                         active_apps: vec!["opera.exe".into()],
                         rtt_ms: Some(84),
@@ -415,11 +415,11 @@ impl App {
             },
             verified_origin: Some(TraceInfo::from_coords(
                 "198.51.100.14".into(),
-                "AE".into(),
-                "United Arab Emirates".into(),
-                Some("Dubai".into()),
-                Some("DXB".into()),
-                Some((25.25, 55.36)),
+                "ES".into(),
+                "Spain".into(),
+                Some("Madrid".into()),
+                Some("MAD".into()),
+                Some((40.42, -3.70)),
             )),
             ..Default::default()
         });
@@ -588,6 +588,39 @@ impl App {
     }
 
     fn scan_running_apps(&mut self) {
+        if self.demo.is_some() {
+            let demo_entries = [
+                ("Brave", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                ("Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                ("Firefox", r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+                ("Minecraft", r"C:\XboxGames\Minecraft Launcher\Content\Minecraft.exe"),
+                ("OBS Studio", r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"),
+                ("Spotify", r"C:\Program Files\Spotify\Spotify.exe"),
+                ("Steam", r"C:\Program Files (x86)\Steam\steam.exe"),
+                ("Telegram", r"C:\Program Files\Telegram Desktop\Telegram.exe"),
+                ("Valorant", r"C:\Riot Games\VALORANT\live\VALORANT.exe"),
+                ("VLC", r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
+                ("VS Code", r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            ];
+            let groups: Vec<AppGroup> = demo_entries
+                .into_iter()
+                .map(|(name, raw_path)| {
+                    let path = PathBuf::from(raw_path);
+                    let rk = rules::normalize(&path);
+                    AppGroup {
+                        group_key: name.to_ascii_lowercase(),
+                        display_name: name.to_string(),
+                        primary_path: path.clone(),
+                        paths: vec![path],
+                        rule_keys: vec![rk],
+                    }
+                })
+                .collect();
+            let now = Instant::now();
+            self.running.update(groups, self.running_list_hovered, now);
+            self.last_running_scan = Some(now);
+            return;
+        }
         use sysinfo::{ProcessesToUpdate, System};
         let show_individual = self
             .state
@@ -647,7 +680,7 @@ impl App {
                 .iter()
                 .map(|ex| RouteArc {
                     origin: Some(origin.clone()),
-                    exit: globe::coarse_exit_for_endpoint(&ex.endpoint),
+                    exit: globe::resolve_exit_location(Some(&ex.endpoint), true, Some(&ex.name)).to_geo_point(),
                     is_protected: ex.protected && !ex.blocked,
                     is_blocked: ex.blocked,
                     rtt_ms: ex.rtt_ms,
