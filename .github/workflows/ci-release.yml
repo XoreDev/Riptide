@@ -138,10 +138,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $files = @(Get-ChildItem dist\signed\*.exe | ForEach-Object { $_.FullName }) + @((Resolve-Path dist\signed\SHA256SUMS.txt).Path)
-          gh release create $env:TAG_NAME @files --title "SplitVPN $env:TAG_NAME (Signed)" --generate-notes --latest
+          gh release create $env:TAG_NAME @files --repo $env:GH_REPO --title "SplitVPN $env:TAG_NAME (Signed)" --generate-notes --latest
 
   # Pre-SignPath unsigned release publisher (runs ONLY while SIGNPATH_ENABLED != 'true'
   # so an initial public release exists in the exact installer format SignPath reviews).
@@ -163,6 +164,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $exes = Get-ChildItem dist\unsigned\*.exe
@@ -175,4 +177,4 @@ jobs:
             (Resolve-Path dist\unsigned\THIRD_PARTY_NOTICES.md).Path,
             (Resolve-Path dist\unsigned\LICENSE).Path
           )
-          gh release create $env:TAG_NAME @files --title "SplitVPN $env:TAG_NAME (Pre-Release, Unsigned)" --prerelease --notes "Initial public pre-release built on GitHub Actions while SignPath Foundation open-source code signing approval is pending. Verify downloads against SHA256SUMS.txt or build from source."
+          gh release create $env:TAG_NAME @files --repo $env:GH_REPO --title "SplitVPN $env:TAG_NAME (Pre-Release, Unsigned)" --prerelease --notes "Initial public pre-release built on GitHub Actions while SignPath Foundation open-source code signing approval is pending. Verify downloads against SHA256SUMS.txt or build from source."
