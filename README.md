@@ -57,7 +57,7 @@ See [DESIGN.md](DESIGN.md) for the full technical architecture.
 - **Zero telemetry:** All routing logs, Call Quality charts, and 3D globe rendering stay 100% local. Support logs redact all keys, tokens, SIDs, usernames, and IP literals before export.
 
 > [!NOTE]
-> **Windows SmartScreen Notice (Unsigned Beta Builds):** Until SignPath Foundation open-source code signing is active on tagged releases, Windows SmartScreen may warn on unsigned installer downloads. Verify downloads against `SHA256SUMS.txt` or build directly from source below.
+> **Code Signing Policy:** Free code signing for official tagged releases is provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [SECURITY.md](SECURITY.md). For any unsigned pre-release builds prior to SignPath activation, verify downloads against `SHA256SUMS.txt` or build directly from source below.
 
 ---
 
