@@ -5,7 +5,7 @@
 ; - Stops running SplitVPNSvc, WinDivert, tray, and UI cleanly before upgrading or
 ;   uninstalling, and verifies non-zero exit codes on service registration.
 ; - Does not auto-launch interactive tray from an elevated installer session; relies
-;   on non-elevated user sign-in (HKLM\...\Run) or Start Menu launch.
+;   on per-user HKCU startup managed cleanly inside SplitVPN Settings (no HKLM conflict).
 
 #ifndef AppVersion
   #define AppVersion "0.2.0"
@@ -43,6 +43,7 @@ Name: "{app}"; Permissions: admins-full system-full users-readexec
 Source: "..\target\release\splitvpn-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\splitvpn-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\splitvpn-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\splitvpn-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -53,10 +54,10 @@ Name: "{commondesktop}\SplitVPN"; Filename: "{app}\splitvpn-ui.exe"; Tasks: desk
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
-Name: "autostart_tray"; Description: "Start SplitVPN tray indicator on sign-in (0 MB GPU)"; GroupDescription: "Startup:"; Flags: checkedonce
 
 [Registry]
-Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SplitVPNTray"; ValueData: """{app}\splitvpn-tray.exe"""; Flags: uninsdeletevalue; Tasks: autostart_tray
+; Clean up any legacy HKLM startup entry so Settings -> "Run on Windows startup" (HKCU) is the single source of truth.
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "SplitVPNTray"; Flags: deletevalue uninsdeletevalue
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM splitvpn-tray.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "StopSplitVPNTray"

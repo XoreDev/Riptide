@@ -6,6 +6,7 @@
 
 use crate::config::WgConfig;
 use crate::packet::{self, PROTO_UDP};
+use crate::vault;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use boringtun::noise::{Tunn, TunnResult};
@@ -19,8 +20,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const API: &str = "https://api.cloudflareclient.com/v0a5641";
 pub const TOS_URL: &str = "https://www.cloudflare.com/application/terms/";
 
-/// WARP ingress addresses. On some networks 162.159.x completes the handshake
-/// but drops all data, so every candidate is tested with a real DNS query.
+const WARP_DPAPI_PURPOSE: &str = "warp-account";
+
+/// WARP ingress addresses across multiple ports. On some networks 162.159.x completes
+/// the handshake but drops all data, so every candidate is tested with a real DNS query
+/// and ranked by measured round-trip time.
 const CANDIDATES: &[&str] = &[
     "188.114.97.1:2408",
     "188.114.96.1:2408",
@@ -30,9 +34,19 @@ const CANDIDATES: &[&str] = &[
     "162.159.193.1:2408",
     "162.159.195.1:2408",
     "188.114.97.1:854",
+    "188.114.97.1:894",
+    "188.114.96.1:500",
+    "188.114.96.1:1701",
     "162.159.192.1:500",
+    "162.159.192.1:1701",
     "162.159.192.1:4500",
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointBenchmark {
+    pub endpoint: String,
+    pub rtt_ms: u32,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Account {
@@ -70,6 +84,33 @@ impl Account {
         }
         std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
+    }
+
+    /// Load a DPAPI-encrypted WARP account, automatically migrating and zero-wiping
+    /// any legacy plaintext `warp-account.toml` file if present.
+    pub fn load_protected(dpapi_path: &Path, legacy_toml_path: Option<&Path>) -> Result<Option<Account>> {
+        if !dpapi_path.exists()
+            && let Some(legacy) = legacy_toml_path
+            && legacy.exists()
+        {
+            let _ = vault::migrate_plaintext_secret(legacy, dpapi_path, WARP_DPAPI_PURPOSE)?;
+        }
+        let Some(mut raw) = vault::read_protected(dpapi_path, WARP_DPAPI_PURPOSE)? else {
+            return Ok(None);
+        };
+        let parsed = std::str::from_utf8(&raw)
+            .context("WARP DPAPI vault is not valid UTF-8")
+            .and_then(|s| toml::from_str::<Account>(s).context("parse protected WARP account"));
+        vault::zeroize_bytes(&mut raw);
+        Ok(Some(parsed?))
+    }
+
+    /// Persist the WARP account encrypted via Windows DPAPI with atomic replace.
+    pub fn save_protected(&self, dpapi_path: &Path) -> Result<()> {
+        let mut text = toml::to_string_pretty(self)?.into_bytes();
+        let res = vault::atomic_write_protected(dpapi_path, &text, WARP_DPAPI_PURPOSE);
+        vault::zeroize_bytes(&mut text);
+        res
     }
 
     /// A WireGuard config for this account using `endpoint`.
@@ -177,57 +218,129 @@ pub fn prepare(path: &Path, tos_accepted: bool, status: &dyn Fn(&str)) -> Result
     account.to_config(&ep)
 }
 
-/// Test every candidate at once; return the first that answers a DNS query
-/// sent through the tunnel (preferring earlier candidates when several do).
-pub fn pick_endpoint(cfg: &WgConfig, candidates: &[String], timeout: Duration) -> Option<String> {
+/// DPAPI-encrypted variant of [`prepare`] used by `splitvpn-svc`: stores WARP
+/// private key and access token encrypted under the service DPAPI identity
+/// (`warp-account.dpapi`), migrating any legacy plaintext `warp-account.toml`.
+pub fn prepare_protected(
+    dpapi_path: &Path,
+    legacy_toml_path: Option<&Path>,
+    tos_accepted: bool,
+    status: &dyn Fn(&str),
+) -> Result<WgConfig> {
+    let mut account = match Account::load_protected(dpapi_path, legacy_toml_path)? {
+        Some(a) => a,
+        None => {
+            if !tos_accepted {
+                bail!("Agree to Cloudflare's WARP terms first ({TOS_URL})");
+            }
+            status("Creating your free WARP account...");
+            let a = register()?;
+            a.save_protected(dpapi_path)?;
+            a
+        }
+    };
+    status("Benchmarking fastest WARP server on this network...");
+    let mut order: Vec<String> = Vec::new();
+    for c in account
+        .best_endpoint
+        .iter()
+        .chain([&account.endpoint])
+        .map(String::as_str)
+        .chain(CANDIDATES.iter().copied())
+    {
+        if !order.iter().any(|o| o == c) {
+            order.push(c.to_string());
+        }
+    }
+    let base = account.to_config(&account.endpoint)?;
+    let best = pick_fastest_endpoint(&base, &order, Duration::from_secs(5))
+        .context("no WARP server answered. Is UDP blocked on this network?")?;
+    if account.best_endpoint.as_deref() != Some(best.endpoint.as_str()) {
+        account.best_endpoint = Some(best.endpoint.clone());
+        account.save_protected(dpapi_path)?;
+    }
+    account.to_config(&best.endpoint)
+}
+
+fn rand_wg_index() -> u32 {
+    let mut bytes = [0u8; 4];
+    let _ = getrandom::fill(&mut bytes);
+    (u32::from_ne_bytes(bytes) >> 8).max(1)
+}
+
+/// Test every candidate concurrently with CSPRNG sender indices; return the
+/// fastest verified endpoint ranked by actual handshake+DNS round-trip latency.
+pub fn pick_fastest_endpoint(
+    cfg: &WgConfig,
+    candidates: &[String],
+    timeout: Duration,
+) -> Option<EndpointBenchmark> {
     let (tx, rx) = mpsc::channel();
-    for (i, c) in candidates.iter().enumerate() {
+    for c in candidates {
         let (cfg, c, tx) = (cfg.clone(), c.clone(), tx.clone());
         std::thread::spawn(move || {
-            let ok = c.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())).is_some_and(|a| passes_traffic(&cfg, a, timeout));
-            let _ = tx.send((i, c, ok));
+            let rtt = c
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut a| a.find(|a| a.is_ipv4()))
+                .and_then(|a| measure_endpoint_rtt_ms(&cfg, a, timeout));
+            let _ = tx.send((c, rtt));
         });
     }
     drop(tx);
-    // Give earlier (preferred) candidates a short grace period after the first success.
-    let mut best: Option<(usize, String)> = None;
+    let mut best: Option<EndpointBenchmark> = None;
     let mut grace_until: Option<Instant> = None;
     loop {
         let wait = match grace_until {
             Some(t) => t.saturating_duration_since(Instant::now()),
             None => timeout + Duration::from_secs(1),
         };
+        if wait.is_zero() && grace_until.is_some() {
+            break;
+        }
         match rx.recv_timeout(wait) {
-            Ok((i, c, true)) => {
-                if best.as_ref().is_none_or(|(b, _)| i < *b) {
-                    best = Some((i, c));
+            Ok((ep, Some(rtt_ms))) => {
+                if best.as_ref().is_none_or(|b| rtt_ms < b.rtt_ms) {
+                    best = Some(EndpointBenchmark { endpoint: ep, rtt_ms });
                 }
-                if best.as_ref().is_some_and(|(b, _)| *b == 0) {
-                    break;
-                }
-                grace_until.get_or_insert(Instant::now() + Duration::from_millis(300));
+                // Wait a short 250 ms grace window after the first responder so an even
+                // faster peer that finished DNS resolution slightly later can win.
+                grace_until.get_or_insert(Instant::now() + Duration::from_millis(250));
             }
-            Ok(_) => {}
+            Ok((_, None)) => {}
             Err(_) => break,
         }
     }
-    best.map(|(_, c)| c)
+    best
+}
+
+/// Test every candidate at once; return the fastest endpoint that answers a DNS
+/// query sent through the tunnel.
+pub fn pick_endpoint(cfg: &WgConfig, candidates: &[String], timeout: Duration) -> Option<String> {
+    pick_fastest_endpoint(cfg, candidates, timeout).map(|b| b.endpoint)
 }
 
 /// Handshake with `ep`, send a DNS query for cloudflare.com to 1.1.1.1 through
-/// the tunnel, and report whether any reply comes back.
-pub fn passes_traffic(cfg: &WgConfig, ep: SocketAddr, timeout: Duration) -> bool {
-    let Some(me) = cfg.tunnel_ipv4() else { return false };
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return false };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let mut tunn = Tunn::new(StaticSecret::from(cfg.private_key), PublicKey::from(cfg.peer_public_key), cfg.preshared_key, None, 1, None);
+/// the tunnel, and return the measured round-trip time in milliseconds on success.
+pub fn measure_endpoint_rtt_ms(cfg: &WgConfig, ep: SocketAddr, timeout: Duration) -> Option<u32> {
+    let me = cfg.tunnel_ipv4()?;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+    let mut tunn = Tunn::new(
+        StaticSecret::from(cfg.private_key),
+        PublicKey::from(cfg.peer_public_key),
+        cfg.preshared_key,
+        None,
+        rand_wg_index(),
+        None,
+    );
     let mut out = vec![0u8; 2048];
     let mut buf = vec![0u8; 4096];
     let query = dns_query(me, Ipv4Addr::new(1, 1, 1, 1), "cloudflare.com");
+    let start = Instant::now();
     if let TunnResult::WriteToNetwork(d) = tunn.encapsulate(&query, &mut out) {
         let _ = sock.send_to(d, ep);
     }
-    let start = Instant::now();
     while start.elapsed() < timeout {
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
@@ -240,19 +353,32 @@ pub fn passes_traffic(cfg: &WgConfig, ep: SocketAddr, timeout: Duration) -> bool
         };
         let mut first = true;
         loop {
-            let r = if first { tunn.decapsulate(Some(from.ip()), &buf[..n], &mut out) } else { tunn.decapsulate(None, &[], &mut out) };
+            let r = if first {
+                tunn.decapsulate(Some(from.ip()), &buf[..n], &mut out)
+            } else {
+                tunn.decapsulate(None, &[], &mut out)
+            };
             first = false;
             match r {
                 TunnResult::WriteToNetwork(d) => {
                     let _ = sock.send_to(d, ep);
                     continue;
                 }
-                TunnResult::WriteToTunnelV4(..) => return true,
+                TunnResult::WriteToTunnelV4(..) => {
+                    let ms = start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+                    return Some(ms);
+                }
                 _ => break,
             }
         }
     }
-    false
+    None
+}
+
+/// Handshake with `ep`, send a DNS query for cloudflare.com to 1.1.1.1 through
+/// the tunnel, and report whether any reply comes back.
+pub fn passes_traffic(cfg: &WgConfig, ep: SocketAddr, timeout: Duration) -> bool {
+    measure_endpoint_rtt_ms(cfg, ep, timeout).is_some()
 }
 
 /// IPv4/UDP DNS A query, as a raw packet from `src`.
@@ -380,6 +506,13 @@ mod tests {
         let a = parse_registration(&j, "k".into()).unwrap();
         a.save(&path).unwrap();
         assert_eq!(Account::load(&path).unwrap(), Some(a));
+        // DPAPI round-trip and automatic legacy plaintext migration.
+        let dpapi = dir.join("warp-account.dpapi");
+        let loaded = Account::load_protected(&dpapi, Some(&path)).unwrap().unwrap();
+        assert_eq!(loaded.device_id, "dev-123");
+        assert!(!path.exists(), "legacy plaintext warp-account.toml must be removed after DPAPI migration");
+        let raw_on_disk = std::fs::read(&dpapi).unwrap();
+        assert!(!String::from_utf8_lossy(&raw_on_disk).contains("tok-456"));
         std::fs::remove_dir_all(dir).ok();
     }
 }

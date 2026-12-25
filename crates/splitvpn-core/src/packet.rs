@@ -1,6 +1,6 @@
 //! Minimal IPv4 / IPv6 header parsing plus the rewrites the NAT needs.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
@@ -35,8 +35,21 @@ impl V4 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V6 {
     pub next_header: u8,
-    /// Ports when the first next-header is TCP/UDP (extension headers are not walked).
+    pub src: Ipv6Addr,
+    pub dst: Ipv6Addr,
+    pub l4_offset: usize,
+    /// Ports when TCP/UDP is reached cleanly (after walking any extension headers).
     pub ports: Option<(u16, u16)>,
+    pub tcp_flags: u8,
+}
+
+impl V6 {
+    pub fn is_syn(&self) -> bool {
+        self.next_header == PROTO_TCP && self.tcp_flags & TCP_SYN != 0
+    }
+    pub fn is_fin_or_rst(&self) -> bool {
+        self.next_header == PROTO_TCP && self.tcp_flags & (TCP_FIN | TCP_RST) != 0
+    }
 }
 
 pub enum Parsed {
@@ -90,6 +103,8 @@ pub fn parse_v6(pkt: &[u8]) -> Option<V6> {
     if pkt.len() < 40 || pkt[0] >> 4 != 6 {
         return None;
     }
+    let src = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).ok()?);
+    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).ok()?);
     let mut next_header = pkt[6];
     let mut offset = 40usize;
     for _ in 0..8 {
@@ -117,7 +132,7 @@ pub fn parse_v6(pkt: &[u8]) -> Option<V6> {
                 next_header = next;
                 offset += 8;
                 if frag_off != 0 {
-                    return Some(V6 { next_header, ports: None });
+                    return Some(V6 { next_header, src, dst, l4_offset: offset, ports: None, tcp_flags: 0 });
                 }
             }
             // Authentication Header (51): length = (payload_len + 2) * 4
@@ -137,11 +152,65 @@ pub fn parse_v6(pkt: &[u8]) -> Option<V6> {
         }
     }
     let l4 = &pkt[offset..];
+    let mut tcp_flags = 0;
     let ports = match next_header {
+        PROTO_TCP if l4.len() >= 20 => {
+            tcp_flags = l4[13];
+            Some((be16(l4, 0), be16(l4, 2)))
+        }
         PROTO_TCP | PROTO_UDP if l4.len() >= 4 => Some((be16(l4, 0), be16(l4, 2))),
         _ => None,
     };
-    Some(V6 { next_header, ports })
+    Some(V6 { next_header, src, dst, l4_offset: offset, ports, tcp_flags })
+}
+
+#[inline]
+fn rfc1624_update_ipv6(mut old_sum: u16, old_ip: Ipv6Addr, new_ip: Ipv6Addr) -> u16 {
+    let o = old_ip.octets();
+    let n = new_ip.octets();
+    for i in (0..16).step_by(2) {
+        let ow = u16::from_be_bytes([o[i], o[i + 1]]);
+        let nw = u16::from_be_bytes([n[i], n[i + 1]]);
+        if ow != nw {
+            old_sum = rfc1624_update_word(old_sum, ow, nw);
+        }
+    }
+    old_sum
+}
+
+/// Rewrite IPv6 `src` and/or `dst` in place and update TCP/UDP checksum in O(1)
+/// via RFC 1624 incremental math (used for native Dual-Stack IPv6 tunneling).
+pub fn rewrite_ips_incremental_v6(
+    pkt: &mut [u8],
+    new_src: Option<Ipv6Addr>,
+    new_dst: Option<Ipv6Addr>,
+) -> Option<()> {
+    let h = parse_v6(pkt)?;
+    let csum_off = match h.next_header {
+        PROTO_TCP if pkt.len() >= h.l4_offset + 18 => Some(h.l4_offset + 16),
+        PROTO_UDP if pkt.len() >= h.l4_offset + 8 => Some(h.l4_offset + 6),
+        _ => None,
+    };
+    let mut l4_sum = csum_off.map(|off| be16(pkt, off));
+    if let Some(ns) = new_src {
+        if let Some(ref mut s) = l4_sum {
+            *s = rfc1624_update_ipv6(*s, h.src, ns);
+        }
+        pkt[8..24].copy_from_slice(&ns.octets());
+    }
+    if let Some(nd) = new_dst {
+        if let Some(ref mut s) = l4_sum {
+            *s = rfc1624_update_ipv6(*s, h.dst, nd);
+        }
+        pkt[24..40].copy_from_slice(&nd.octets());
+    }
+    if let (Some(off), Some(mut s)) = (csum_off, l4_sum) {
+        if h.next_header == PROTO_UDP && s == 0 {
+            s = 0xffff;
+        }
+        pkt[off..off + 2].copy_from_slice(&s.to_be_bytes());
+    }
+    Some(())
 }
 
 /// One's-complement sum of 16-bit words (not folded).

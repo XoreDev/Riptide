@@ -28,10 +28,15 @@ pub enum DecisionReason {
     MatchedRuleTunnel,
     MatchedRuleOutsideAllowedIps,
     MatchedRuleIpv6Blocked,
+    LanBypassDirect,
     UnselectedAppDirect,
+    AppPausedDirect,
     PreExistingTcpDirect,
     UnknownOwnerDirect,
     DnsRedirectedToTunnel,
+    PerAppDnsTunnel,
+    DnsAdBlocked,
+    DomainBypassDirect,
     ExplicitlyOffDirect,
 }
 
@@ -40,13 +45,18 @@ impl DecisionReason {
     /// zero buzzwords, concrete cause).
     pub fn explain(&self) -> &'static str {
         match self {
-            Self::MatchedRuleTunnel => "Sent through the VPN because this app is in your Protected Apps list.",
+            Self::MatchedRuleTunnel => "Sent through the VPN because this app is protected.",
             Self::MatchedRuleOutsideAllowedIps => "Sent over your normal internet because this address is excluded by your VPN profile.",
             Self::MatchedRuleIpv6Blocked => "IPv6 was blocked for this protected app so it stays inside the VPN without leaking.",
+            Self::LanBypassDirect => "Stayed on your local network so printers, NAS, Chromecast, and local devices keep working.",
             Self::UnselectedAppDirect => "Used your normal internet because this app is not in your Protected Apps list.",
-            Self::PreExistingTcpDirect => "This connection was already open before SplitVPN connected. Restart the app to move it into the VPN.",
+            Self::AppPausedDirect => "Used your normal internet because VPN protection is temporarily paused for this app.",
+            Self::PreExistingTcpDirect => "This connection was already open before SplitVPN connected. Enable instant switch in Settings or restart the app to move it into the VPN.",
             Self::UnknownOwnerDirect => "Windows did not report which app opened this connection, so it stayed on your normal internet.",
-            Self::DnsRedirectedToTunnel => "Website address lookup (DNS) was sent through the VPN.",
+            Self::DnsRedirectedToTunnel => "System-wide website address lookup (DNS) was sent through the VPN.",
+            Self::PerAppDnsTunnel => "Protected app website lookup (DNS) was sent through the VPN.",
+            Self::DnsAdBlocked => "Blocked an ad, tracker, or malware domain locally before it left your PC.",
+            Self::DomainBypassDirect => "Stayed on your normal internet because this domain is in your direct-domains bypass list.",
             Self::ExplicitlyOffDirect => "Used your normal internet because SplitVPN is disconnected.",
         }
     }

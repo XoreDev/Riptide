@@ -11,7 +11,9 @@ use splitvpn_core::ipc::{IpcClient, IpcRequest, IpcResponse, PIPE_NAME};
 use splitvpn_core::state::{OverrideMode, ServiceState, TrayVisualState};
 use std::ffi::c_void;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -104,16 +106,25 @@ fn send_cmd(req: IpcRequest) {
     let _ = IpcClient::request_once(PIPE_NAME, CLIENT_VERSION, &req);
 }
 
-fn refresh_tray(tray: &TrayIcon, status_item: &MenuItem, last_visual: &mut Option<TrayVisualState>) {
-    let (visual, verdict) = match query_state() {
+fn refresh_tray_from_snapshot(
+    tray: &TrayIcon,
+    status_item: &MenuItem,
+    cached: &Option<ServiceState>,
+    last_visual: &mut Option<TrayVisualState>,
+    last_verdict: &mut String,
+) {
+    let (visual, verdict) = match cached {
         Some(st) => (st.tray_visual(), st.tray_verdict()),
         None => (
             TrayVisualState::Degraded,
             "SplitVPN: Service stopped (open SplitVPN for details)".to_string(),
         ),
     };
-    status_item.set_text(&verdict);
-    let _ = tray.set_tooltip(Some(&verdict));
+    if *last_verdict != verdict {
+        status_item.set_text(&verdict);
+        let _ = tray.set_tooltip(Some(&verdict));
+        *last_verdict = verdict;
+    }
     if *last_visual != Some(visual) {
         let _ = tray.set_icon(Some(tray_icon_for(visual)));
         *last_visual = Some(visual);
@@ -166,20 +177,27 @@ fn main() -> anyhow::Result<()> {
     }
     let menu = Menu::new();
     let status_item = MenuItem::new("SplitVPN: Checking service...", false, None);
+    let apps_item = MenuItem::new("Protected apps: --", false, None);
     let open_item = MenuItem::new("Open SplitVPN", true, None);
     let mode_auto = MenuItem::new("Mode: Auto-Connect", true, None);
     let mode_on = MenuItem::new("Mode: Always On", true, None);
     let mode_off = MenuItem::new("Pause Protection", true, None);
+    let warp_item = MenuItem::new("Server: Free WARP (Auto)", true, None);
+    let avoid_item = MenuItem::new("Toggle Avoid My Country", true, None);
     let reconnect_item = MenuItem::new("Reconnect Now", true, None);
     let quit_item = MenuItem::new("Quit Tray", true, None);
 
     menu.append(&status_item)?;
+    menu.append(&apps_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&open_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&mode_auto)?;
     menu.append(&mode_on)?;
     menu.append(&mode_off)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&warp_item)?;
+    menu.append(&avoid_item)?;
     menu.append(&reconnect_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit_item)?;
@@ -194,11 +212,40 @@ fn main() -> anyhow::Result<()> {
     let auto_id = mode_auto.id().clone();
     let on_id = mode_on.id().clone();
     let off_id = mode_off.id().clone();
+    let warp_id = warp_item.id().clone();
+    let avoid_id = avoid_item.id().clone();
     let recon_id = reconnect_item.id().clone();
     let quit_id = quit_item.id().clone();
 
-    let dirty = Arc::new(Mutex::new(true));
-    let dirty_m = dirty.clone();
+    // Non-blocking background IPC worker so Win32 tray message loop NEVER stalls (B-11 fix).
+    let latest_state: Arc<Mutex<Option<ServiceState>>> = Arc::new(Mutex::new(None));
+    let stop_worker = Arc::new(AtomicBool::new(false));
+    let wake_pair = Arc::new((Mutex::new(true), Condvar::new()));
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<IpcRequest>>();
+
+    {
+        let st_slot = latest_state.clone();
+        let stop_w = stop_worker.clone();
+        let wake_w = wake_pair.clone();
+        let _ = std::thread::Builder::new().name("tray-ipc".into()).spawn(move || {
+            while !stop_w.load(Ordering::Relaxed) {
+                while let Ok(reqs) = cmd_rx.try_recv() {
+                    for req in reqs {
+                        send_cmd(req);
+                    }
+                }
+                let snap = query_state();
+                *st_slot.lock().unwrap() = snap;
+                let (lock, cv) = &*wake_w;
+                let mut woke = lock.lock().unwrap();
+                if !*woke && !stop_w.load(Ordering::Relaxed) {
+                    let (g, _) = cv.wait_timeout(woke, Duration::from_millis(1500)).unwrap();
+                    woke = g;
+                }
+                *woke = false;
+            }
+        });
+    }
 
     TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
         if let TrayIconEvent::DoubleClick { .. } = e {
@@ -206,31 +253,76 @@ fn main() -> anyhow::Result<()> {
         }
     }));
 
+    let wake_m = wake_pair.clone();
+    let st_m = latest_state.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+        let wake_worker = || {
+            let (lock, cv) = &*wake_m;
+            *lock.lock().unwrap() = true;
+            cv.notify_one();
+        };
         if e.id == open_id {
             spawn_ui();
         } else if e.id == auto_id {
-            send_cmd(IpcRequest::SetOverride { mode: OverrideMode::AutoConnect });
-            *dirty_m.lock().unwrap() = true;
+            // Enable persisted auto_connect AND switch override to AutoConnect (B-11 fix).
+            let _ = cmd_tx.send(vec![
+                IpcRequest::SetAutoConnect { enabled: true },
+                IpcRequest::SetOverride { mode: OverrideMode::AutoConnect },
+            ]);
+            wake_worker();
         } else if e.id == on_id {
-            send_cmd(IpcRequest::SetOverride { mode: OverrideMode::ManualAlwaysOn });
-            *dirty_m.lock().unwrap() = true;
+            let _ = cmd_tx.send(vec![IpcRequest::SetOverride { mode: OverrideMode::ManualAlwaysOn }]);
+            wake_worker();
         } else if e.id == off_id {
-            send_cmd(IpcRequest::SetOverride { mode: OverrideMode::ExplicitlyOff });
-            *dirty_m.lock().unwrap() = true;
+            let _ = cmd_tx.send(vec![IpcRequest::SetOverride { mode: OverrideMode::ExplicitlyOff }]);
+            wake_worker();
+        } else if e.id == warp_id {
+            let cur_dns = st_m.lock().unwrap().as_ref().is_some_and(|s| s.tunnel_dns);
+            let _ = cmd_tx.send(vec![IpcRequest::SetConfig {
+                use_own_config: false,
+                config_name: None,
+                config_text: None,
+                tunnel_dns: cur_dns,
+                warp_tos_accepted: true,
+            }]);
+            wake_worker();
+        } else if e.id == avoid_id {
+            let next = !st_m.lock().unwrap().as_ref().is_some_and(|s| s.avoid_home_country);
+            let _ = cmd_tx.send(vec![IpcRequest::SetAvoidHomeCountry { enabled: next }]);
+            wake_worker();
         } else if e.id == recon_id {
-            send_cmd(IpcRequest::ReconnectNow);
-            *dirty_m.lock().unwrap() = true;
+            let _ = cmd_tx.send(vec![IpcRequest::ReconnectNow]);
+            wake_worker();
         } else if e.id == quit_id {
             unsafe { PostQuitMessage(0) };
         }
     })));
 
     let mut last_visual = None;
-    refresh_tray(&tray, &status_item, &mut last_visual);
+    let mut last_verdict = String::new();
+    let mut last_apps_lbl = String::new();
+    let update_apps_label = |snap: &Option<ServiceState>, last: &mut String| {
+        let lbl = match snap {
+            Some(s) => format!(
+                "Protected apps: {} | Avoid country: {}",
+                s.apps.len(),
+                if s.avoid_home_country { "On" } else { "Off" }
+            ),
+            None => "Protected apps: --".to_string(),
+        };
+        if *last != lbl {
+            apps_item.set_text(&lbl);
+            *last = lbl;
+        }
+    };
+    {
+        let snap = latest_state.lock().unwrap().clone();
+        refresh_tray_from_snapshot(&tray, &status_item, &snap, &mut last_visual, &mut last_verdict);
+        update_apps_label(&snap, &mut last_apps_lbl);
+    }
 
     unsafe {
-        SetTimer(std::ptr::null_mut(), 1, 2000, std::ptr::null());
+        SetTimer(std::ptr::null_mut(), 1, 500, std::ptr::null());
         let mut msg = Msg {
             hwnd: std::ptr::null_mut(),
             message: 0,
@@ -240,13 +332,20 @@ fn main() -> anyhow::Result<()> {
             pt: Point { x: 0, y: 0 },
         };
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if msg.message == WM_TIMER || *dirty.lock().unwrap() {
-                *dirty.lock().unwrap() = false;
-                refresh_tray(&tray, &status_item, &mut last_visual);
+            if msg.message == WM_TIMER {
+                let snap = latest_state.lock().unwrap().clone();
+                refresh_tray_from_snapshot(&tray, &status_item, &snap, &mut last_visual, &mut last_verdict);
+                update_apps_label(&snap, &mut last_apps_lbl);
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    stop_worker.store(true, Ordering::SeqCst);
+    {
+        let (lock, cv) = &*wake_pair;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
     }
     Ok(())
 }

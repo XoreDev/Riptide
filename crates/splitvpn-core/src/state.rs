@@ -8,8 +8,10 @@
 use crate::geo::TraceInfo;
 use crate::multi_exit::ExitSummary;
 use crate::rehearsal::ActiveTrialInfo;
+use crate::rules::{DnsFilterMode, SplitMode};
 use crate::scheduler::StutterSample;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -83,6 +85,14 @@ pub struct SavedProfileSummary {
     pub active: bool,
 }
 
+/// Cumulative per-app tunnel traffic snapshot for live sidebar speed meters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppTrafficStat {
+    pub app_name: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
 /// Single source of truth served by `splitvpn-svc` over IPC.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +144,26 @@ pub struct ServiceState {
     pub run_on_startup: bool,
     /// Launch quietly in the system tray without opening the desktop window.
     pub start_minimized: bool,
+    /// Send port-53 DNS lookups from PROTECTED apps through the VPN (standard-user safe).
+    pub per_app_dns: bool,
+    /// Keep local LAN, router, printer, NAS, and mDNS/multicast direct.
+    pub bypass_lan: bool,
+    /// Opt-in: reset pre-existing TCP sockets on add/remove for 0s handoff.
+    pub instant_socket_handoff: bool,
+    /// Include listed apps vs Exclude listed apps (protect everything else).
+    pub split_mode: SplitMode,
+    /// Temporarily paused app rules (stay in list, bypass VPN until resumed).
+    pub paused_apps: Vec<PathBuf>,
+    /// Per-app exit server overrides: normalized app path -> saved profile name.
+    pub app_exits: BTreeMap<String, String>,
+    /// Built-in local zero-latency DNS ad/tracker/malware filter mode.
+    pub dns_filter_mode: DnsFilterMode,
+    /// Domain/SNI bypass patterns kept direct inside protected browsers.
+    pub bypass_domains: Vec<String>,
+    /// Live per-app cumulative TX/RX byte counters.
+    pub app_traffic: Vec<AppTrafficStat>,
+    /// Active effective tunnel MTU (may be raised dynamically via PMTUD).
+    pub effective_mtu: u16,
 }
 
 impl ServiceState {

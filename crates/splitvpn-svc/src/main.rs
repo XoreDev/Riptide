@@ -16,8 +16,8 @@ use splitvpn_core::rehearsal::{self, TimedTrialTracker};
 use splitvpn_core::rules::{self, AppRules, Settings};
 use splitvpn_core::scheduler::{StutterRing, StutterSample};
 use splitvpn_core::state::{
-    AutoConnectController, DataPathState, DesiredEngine, EnforcementState, HandshakeState,
-    OverrideMode, SavedProfileSummary, ServiceState,
+    AppTrafficStat, AutoConnectController, DataPathState, DesiredEngine, EnforcementState,
+    HandshakeState, OverrideMode, SavedProfileSummary, ServiceState,
 };
 use splitvpn_core::vault;
 use splitvpn_core::win::{self, wfp::WfpAppBlocker, Address, Divert, WinDivertLib};
@@ -79,6 +79,8 @@ struct ServiceRuntime {
     windivert_dir: PathBuf,
     data_root: PathBuf,
     stop_flag: Arc<AtomicBool>,
+    idle_guard_active: Arc<AtomicBool>,
+    sys: sysinfo::System,
 }
 
 /// Safe `%ProgramData%\splitvpn` root; refuses reparse points (C-4 fix).
@@ -94,10 +96,22 @@ fn secure_data_root() -> Result<PathBuf> {
 }
 
 impl ServiceRuntime {
-    fn new(data_root: PathBuf, windivert_dir: PathBuf, stop_flag: Arc<AtomicBool>) -> Self {
+    fn new(
+        data_root: PathBuf,
+        windivert_dir: PathBuf,
+        stop_flag: Arc<AtomicBool>,
+        idle_guard_active: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             ctrl: AutoConnectController::new(Duration::from_secs(DEFAULT_GRACE_SECS)),
-            settings: Settings { tunnel_dns: false, warp_tos_accepted: true, auto_connect: true, ..Default::default() },
+            settings: Settings {
+                tunnel_dns: false,
+                per_app_dns: true,
+                bypass_lan: true,
+                warp_tos_accepted: true,
+                auto_connect: true,
+                ..Default::default()
+            },
             config_name: None,
             owner_sid: None,
             engine: None,
@@ -132,6 +146,8 @@ impl ServiceRuntime {
             windivert_dir,
             data_root,
             stop_flag,
+            idle_guard_active,
+            sys: sysinfo::System::new(),
         }
     }
 
@@ -151,6 +167,40 @@ impl ServiceRuntime {
 
     fn user_vault_profile_path(&self) -> Option<PathBuf> {
         self.user_settings_path().map(|p| p.with_file_name("profile.wg.dpapi"))
+    }
+
+    fn user_warp_vault_path(&self) -> Option<PathBuf> {
+        self.user_settings_path().map(|p| p.with_file_name("warp-account.dpapi"))
+    }
+
+    fn user_warp_legacy_toml_path(&self) -> Option<PathBuf> {
+        self.user_settings_path().map(|p| p.with_file_name("warp-account.toml"))
+    }
+
+    /// Sync the currently selected named `.dpapi` profile into `profile.wg.dpapi`
+    /// so service restarts always resume the exact active server (B-5, B-6).
+    fn sync_active_vault_profile(&self, profile_name: &str) {
+        let Some(dir) = self.user_profiles_dir() else { return };
+        let Some(vp) = self.user_vault_profile_path() else { return };
+        let src = dir.join(format!("{profile_name}.dpapi"));
+        if let Ok(Some(mut bytes)) = vault::read_protected(&src, "wg-profile") {
+            let _ = vault::atomic_write_protected(&vp, &bytes, "wg-profile");
+            vault::zeroize_bytes(&mut bytes);
+        }
+    }
+
+    /// Active (non-paused) apps used for rule matching and WFP guarding.
+    fn effective_apps(&self) -> Vec<PathBuf> {
+        if self.settings.paused_apps.is_empty() {
+            return self.settings.apps.clone();
+        }
+        let paused: HashSet<String> = self.settings.paused_apps.iter().map(|p| rules::normalize(p)).collect();
+        self.settings
+            .apps
+            .iter()
+            .filter(|p| !paused.contains(&rules::normalize(p)))
+            .cloned()
+            .collect()
     }
 
     fn user_profiles_dir(&self) -> Option<PathBuf> {
@@ -291,8 +341,10 @@ impl ServiceRuntime {
                     .is_some_and(|c| c.eq_ignore_ascii_case(&foreign_name));
             if !already_on_it {
                 self.settings.use_own_config = true;
-                self.config_name = Some(foreign_name);
+                self.settings.active_profile_name = Some(foreign_name.clone());
+                self.config_name = Some(foreign_name.clone());
                 self.cached_own = Some(foreign_cfg);
+                self.sync_active_vault_profile(&foreign_name);
                 self.home_country_conflict = None;
                 self.save_user_settings();
                 if self.engine.is_some() {
@@ -325,7 +377,17 @@ impl ServiceRuntime {
         }
         // Load DPAPI-protected WireGuard profile(s) from service vault (never plaintext on disk).
         self.load_saved_profiles();
-        if let Some(vp) = self.user_vault_profile_path()
+        // Restore persisted active profile name across restarts (B-5, B-6 fix).
+        if let Some(saved_name) = self.settings.active_profile_name.clone()
+            && let Some((found_name, found_cfg)) = self
+                .saved_profiles
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&saved_name))
+                .cloned()
+        {
+            self.config_name = Some(found_name);
+            self.cached_own = Some(found_cfg);
+        } else if let Some(vp) = self.user_vault_profile_path()
             && let Ok(Some(mut bytes)) = vault::read_protected(&vp, "wg-profile")
         {
             if let Ok(text) = std::str::from_utf8(&bytes)
@@ -368,7 +430,15 @@ impl ServiceRuntime {
         self.origin_rx = None;
         self.active_apps.clear();
         self.trial = TimedTrialTracker::default();
-        self.settings = Settings { tunnel_dns: false, warp_tos_accepted: true, auto_connect: true, ..Default::default() };
+        self.settings = Settings {
+            tunnel_dns: false,
+            per_app_dns: true,
+            bypass_lan: true,
+            warp_tos_accepted: true,
+            auto_connect: true,
+            ..Default::default()
+        };
+        self.config_name = None;
         self.ctrl.apply_startup_preference(true);
     }
 
@@ -402,13 +472,14 @@ impl ServiceRuntime {
         }
         self.desired_guarded.clear();
         self.applied_guarded.clear();
+        self.idle_guard_active.store(false, Ordering::Release);
     }
 
     /// Expand version-wildcarded rules to concrete local `.exe` files on disk.
     fn concrete_guarded_paths(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for p in &self.settings.apps {
+        for p in &self.effective_apps() {
             if !win::is_reparse_point(p) && p.exists() && seen.insert(rules::normalize(p)) {
                 out.push(p.clone());
             }
@@ -458,6 +529,7 @@ impl ServiceRuntime {
                 let old = self.blocker.replace(b);
                 drop(old);
                 self.applied_guarded = applied;
+                self.idle_guard_active.store(!self.applied_guarded.is_empty(), Ordering::Release);
             }
             Err(e) => {
                 self.last_error = Some(format!("WFP idle guard unavailable: {e}"));
@@ -466,15 +538,46 @@ impl ServiceRuntime {
     }
 
     fn start_tunnel_with(&mut self, cfg: &WgConfig) {
-        let rules = AppRules::new(&self.settings.apps);
-        match Engine::start_with_policy(
-            cfg,
-            rules,
-            self.settings.tunnel_dns,
-            self.settings.protect_child_processes,
-            &self.settings.voice_priority_apps,
-            &self.windivert_dir,
-        ) {
+        let active_rules = AppRules::new(&self.effective_apps());
+        let primary_name = if self.settings.use_own_config {
+            self.config_name.clone().unwrap_or_else(|| "Custom server".into())
+        } else {
+            "Cloudflare WARP".into()
+        };
+        // Collect unique secondary WireGuard profiles referenced by per-app exit pins.
+        let mut secondary_exits = Vec::new();
+        let mut seen_sec = HashSet::new();
+        for prof_name in self.settings.app_exits.values() {
+            if self.settings.use_own_config
+                && self.config_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(prof_name))
+            {
+                continue;
+            }
+            if seen_sec.insert(prof_name.to_ascii_lowercase())
+                && let Some((found_name, found_cfg)) = self
+                    .saved_profiles
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(prof_name))
+                    .cloned()
+            {
+                secondary_exits.push(engine::SecondaryExitSpec { name: found_name, cfg: found_cfg });
+            }
+        }
+        let opts = engine::EngineOptions {
+            primary_name,
+            rules: active_rules,
+            split_mode: self.settings.split_mode,
+            tunnel_dns: self.settings.tunnel_dns,
+            per_app_dns: self.settings.per_app_dns,
+            bypass_lan: self.settings.bypass_lan,
+            protect_child_processes: self.settings.protect_child_processes,
+            voice_priority_apps: self.settings.voice_priority_apps.clone(),
+            dns_filter_mode: self.settings.dns_filter_mode,
+            bypass_domains: self.settings.bypass_domains.clone(),
+            secondary_exits,
+            app_exits: self.settings.app_exits.clone(),
+        };
+        match Engine::start_advanced(cfg, opts, &self.windivert_dir) {
             Ok(eng) => {
                 self.engine = Some(eng);
                 // Remove WFP block ONLY after WinDivert NETWORK is actively capturing!
@@ -548,34 +651,41 @@ impl ServiceRuntime {
         }
         // Terms of Service are agreed on install/use per README.md; connect seamlessly via personal WARP.
         self.settings.warp_tos_accepted = true;
-        let Some(warp_path) = self.user_settings_path().map(|p| p.with_file_name("warp-account.toml")) else {
+        let (Some(warp_dpapi), legacy_toml) = (self.user_warp_vault_path(), self.user_warp_legacy_toml_path()) else {
             self.last_error = Some("Cannot determine secure per-user storage path.".into());
             return;
         };
         let req_gen = self.ctrl.bump_generation();
         let (tx, rx) = mpsc::channel();
         let status = self.prep_status.clone();
-        *status.lock().unwrap() = Some("Preparing WARP endpoint...".into());
+        *status.lock().unwrap() = Some("Finding fastest WARP server...".into());
         let _ = std::thread::Builder::new().name("warp-prep".into()).spawn(move || {
             let report = |m: &str| {
                 *status.lock().unwrap() = Some(m.to_string());
             };
-            let res = splitvpn_core::warp::prepare(&warp_path, true, &report).map_err(|e| format!("{e:#}"));
+            let res = splitvpn_core::warp::prepare_protected(
+                &warp_dpapi,
+                legacy_toml.as_deref(),
+                true,
+                &report,
+            )
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send((req_gen, res));
         });
         self.prep_rx = Some(rx);
     }
 
-    fn scan_running_selected(&mut self, sys: &mut sysinfo::System) {
-        if self.settings.apps.is_empty() {
+    fn scan_running_selected(&mut self) {
+        let eff = self.effective_apps();
+        if eff.is_empty() && self.settings.split_mode == rules::SplitMode::Include {
             self.active_apps.clear();
             return;
         }
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let rules = AppRules::new(&self.settings.apps);
+        self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let rules = AppRules::new(&eff);
         let mut names = Vec::new();
         let mut seen = HashSet::new();
-        for p in sys.processes().values() {
+        for p in self.sys.processes().values() {
             if let Some(exe) = p.exe()
                 && rules.matches(exe)
             {
@@ -589,19 +699,62 @@ impl ServiceRuntime {
         self.active_apps = names;
     }
 
+    fn hot_swap_or_restart_for_policy(&mut self, dns_changed: bool) {
+        let eff = self.effective_apps();
+        if let Some(eng) = &self.engine {
+            if dns_changed {
+                self.ensure_idle_guard();
+                self.stop_engine();
+            } else if eff.is_empty() && self.settings.split_mode == rules::SplitMode::Include {
+                self.stop_engine();
+                self.clear_blocker();
+            } else {
+                eng.update_policy_with_exit_names(
+                    AppRules::new(&eff),
+                    self.settings.split_mode,
+                    self.settings.protect_child_processes,
+                    &self.settings.voice_priority_apps,
+                    &self.settings.app_exits,
+                );
+                let active_dns = if self.settings.per_app_dns {
+                    self.active_wg_config().and_then(|c| c.dns_ipv4())
+                } else {
+                    None
+                };
+                eng.update_router_options(self.settings.bypass_lan, active_dns);
+                eng.update_filtering(self.settings.dns_filter_mode, self.settings.bypass_domains.clone());
+            }
+        }
+    }
+
+    fn active_wg_config(&self) -> Option<&WgConfig> {
+        if self.settings.use_own_config {
+            self.cached_own.as_ref()
+        } else {
+            self.cached_warp.as_ref()
+        }
+    }
+
     fn reconcile(&mut self, now: Instant) {
-        // Ticket 7: auto-revert any expired timed rule trial before reconciling.
+        // Ticket 7: auto-revert any expired timed rule trial before reconciling (hot-swap when DNS unchanged, B-15).
         if let Some((prev_apps, prev_dns)) = self.trial.poll_expired(now) {
+            let dns_changed = prev_dns != self.settings.tunnel_dns;
             self.settings.apps = prev_apps;
             self.settings.tunnel_dns = prev_dns;
             self.save_user_settings();
-            if self.engine.is_some() {
-                self.ensure_idle_guard();
-                self.stop_engine();
-            }
+            self.hot_swap_or_restart_for_policy(dns_changed);
         }
-        let (desired, grace_rem) =
-            self.ctrl.evaluate(self.settings.apps.len(), self.active_apps.len(), now);
+        let configured_count = if self.settings.split_mode == rules::SplitMode::Exclude {
+            1
+        } else {
+            self.effective_apps().len()
+        };
+        let active_count = if self.settings.split_mode == rules::SplitMode::Exclude {
+            1
+        } else {
+            self.active_apps.len()
+        };
+        let (desired, grace_rem) = self.ctrl.evaluate(configured_count, active_count, now);
         self.grace_remaining = grace_rem;
 
         match desired {
@@ -727,7 +880,7 @@ impl ServiceRuntime {
     fn snapshot(&self) -> ServiceState {
         let now = Instant::now();
         let prep_status = self.prep_status.lock().unwrap().clone();
-        let (handshake, data_path, tx_bytes, rx_bytes, tunnelled_flows, packets_tunnelled, endpoint, tunnel_ip, eng_err) =
+        let (handshake, data_path, tx_bytes, rx_bytes, tunnelled_flows, packets_tunnelled, endpoint, tunnel_ip, eng_err, app_traffic) =
             if let Some(eng) = &self.engine {
                 let s = eng.stats();
                 let ep_str = s.endpoint.map(|e| e.to_string());
@@ -753,6 +906,11 @@ impl ServiceRuntime {
                 } else {
                     DataPathState::Unverified
                 };
+                let traffic = s
+                    .app_bytes
+                    .into_iter()
+                    .map(|(app_name, tx_bytes, rx_bytes)| AppTrafficStat { app_name, tx_bytes, rx_bytes })
+                    .collect();
                 (
                     hs,
                     dp,
@@ -763,9 +921,10 @@ impl ServiceRuntime {
                     ep_str,
                     s.tunnel_ip.map(|ip| ip.to_string()),
                     s.last_error,
+                    traffic,
                 )
             } else {
-                (HandshakeState::None, DataPathState::Unverified, 0, 0, 0, 0, None, None, None)
+                (HandshakeState::None, DataPathState::Unverified, 0, 0, 0, 0, None, None, None, Vec::new())
             };
 
         let enforcement = if self.ctrl.override_mode() == OverrideMode::ExplicitlyOff {
@@ -803,7 +962,7 @@ impl ServiceRuntime {
             last_error: eng_err.or_else(|| self.last_error.clone()),
             owner_sid: self.owner_sid.clone(),
             active_trial: self.trial.info(now),
-            exits: Vec::new(),
+            exits: self.engine.as_ref().map(|e| e.exit_summaries()).unwrap_or_default(),
             protect_child_processes: self.settings.protect_child_processes,
             voice_priority_apps: self.settings.voice_priority_apps.clone(),
             stutter_samples: self.stutter_ring.snapshot(),
@@ -815,6 +974,20 @@ impl ServiceRuntime {
             show_individual_processes: self.settings.show_individual_processes,
             run_on_startup: self.settings.run_on_startup,
             start_minimized: self.settings.start_minimized,
+            per_app_dns: self.settings.per_app_dns,
+            bypass_lan: self.settings.bypass_lan,
+            instant_socket_handoff: self.settings.instant_socket_handoff,
+            split_mode: self.settings.split_mode,
+            paused_apps: self.settings.paused_apps.clone(),
+            app_exits: self.settings.app_exits.clone(),
+            dns_filter_mode: self.settings.dns_filter_mode,
+            bypass_domains: self.settings.bypass_domains.clone(),
+            app_traffic,
+            effective_mtu: self
+                .engine
+                .as_ref()
+                .map(|e| e.stats().effective_mtu)
+                .unwrap_or_else(|| self.active_wg_config().map(|c| c.mtu).unwrap_or(1280)),
         }
     }
 
@@ -876,25 +1049,41 @@ impl ServiceRuntime {
                         return IpcResponse::Error { code: ErrorCode::InvalidRequest, message: e.to_string() };
                     }
                 }
+                let old_rules = AppRules::new(&self.settings.apps);
+                let new_rules = AppRules::new(&apps);
+                let mut changed_paths = Vec::new();
+                for p in &apps {
+                    if !old_rules.matches(p) {
+                        changed_paths.push(p.clone());
+                    }
+                }
+                for p in &self.settings.apps {
+                    if !new_rules.matches(p) {
+                        changed_paths.push(p.clone());
+                    }
+                }
                 self.settings.apps = apps;
                 self.last_error = None;
                 self.save_user_settings();
                 // Hot-swap rules into the live Engine with ZERO disconnect/re-handshake!
-                // Only tear down if the user removed the very last protected app.
-                if let Some(eng) = &self.engine {
-                    if self.settings.apps.is_empty() {
-                        self.stop_engine();
-                        self.clear_blocker();
-                    } else {
-                        eng.update_policy(
-                            AppRules::new(&self.settings.apps),
-                            self.settings.protect_child_processes,
-                            &self.settings.voice_priority_apps,
-                        );
-                    }
+                self.hot_swap_or_restart_for_policy(false);
+                self.scan_running_selected();
+                // Opt-in 0s socket handoff: reset established TCP sockets for changed apps.
+                if self.settings.instant_socket_handoff && !changed_paths.is_empty() && self.engine.is_some() {
+                    let changed_rules = AppRules::new(&changed_paths);
+                    let pids: Vec<u32> = self
+                        .sys
+                        .processes()
+                        .iter()
+                        .filter_map(|(pid, proc_info)| {
+                            proc_info
+                                .exe()
+                                .filter(|exe| changed_rules.matches(exe))
+                                .map(|_| pid.as_u32())
+                        })
+                        .collect();
+                    let _ = win::reset_tcp_connections_for_pids(&pids);
                 }
-                let mut sys = sysinfo::System::new();
-                self.scan_running_selected(&mut sys);
                 self.reconcile(Instant::now());
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
@@ -936,7 +1125,8 @@ impl ServiceRuntime {
                                 .unwrap_or_else(|| "imported.conf".into());
                             let _ = self.save_named_profile(&clean_name, text, cfg.clone());
                             self.cached_own = Some(cfg);
-                            self.config_name = Some(clean_name);
+                            self.config_name = Some(clean_name.clone());
+                            self.settings.active_profile_name = Some(clean_name);
                         }
                         Err(e) => {
                             return IpcResponse::Error {
@@ -1024,25 +1214,21 @@ impl ServiceRuntime {
                     change.summary(),
                     now,
                 );
+                let dns_changed = next_dns != self.settings.tunnel_dns;
                 self.settings.apps = next_apps;
                 self.settings.tunnel_dns = next_dns;
                 self.save_user_settings();
-                if self.engine.is_some() {
-                    self.ensure_idle_guard();
-                    self.stop_engine();
-                }
+                self.hot_swap_or_restart_for_policy(dns_changed);
                 self.reconcile(now);
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::UndoTrial => {
                 if let Some((prev_apps, prev_dns)) = self.trial.undo() {
+                    let dns_changed = prev_dns != self.settings.tunnel_dns;
                     self.settings.apps = prev_apps;
                     self.settings.tunnel_dns = prev_dns;
                     self.save_user_settings();
-                    if self.engine.is_some() {
-                        self.ensure_idle_guard();
-                        self.stop_engine();
-                    }
+                    self.hot_swap_or_restart_for_policy(dns_changed);
                     self.reconcile(Instant::now());
                 }
                 IpcResponse::State { state: Box::new(self.snapshot()) }
@@ -1104,6 +1290,134 @@ impl ServiceRuntime {
                 self.save_user_settings();
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
+            IpcRequest::SetNetworkOptions { per_app_dns, bypass_lan, instant_socket_handoff } => {
+                self.settings.per_app_dns = per_app_dns;
+                self.settings.bypass_lan = bypass_lan;
+                self.settings.instant_socket_handoff = instant_socket_handoff;
+                self.save_user_settings();
+                self.hot_swap_or_restart_for_policy(false);
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetSplitMode { mode } => {
+                self.settings.split_mode = mode;
+                self.save_user_settings();
+                self.hot_swap_or_restart_for_policy(false);
+                self.scan_running_selected();
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetAppPaused { path, paused } => {
+                if let Err(e) = win::validate_local_exe_path(&path, caller.is_admin) {
+                    return IpcResponse::Error { code: ErrorCode::InvalidRequest, message: e.to_string() };
+                }
+                let target = rules::normalize(&path);
+                self.settings.paused_apps.retain(|p| rules::normalize(p) != target);
+                if paused {
+                    self.settings.paused_apps.push(path);
+                }
+                self.save_user_settings();
+                self.hot_swap_or_restart_for_policy(false);
+                self.scan_running_selected();
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetAppExit { path, profile_name } => {
+                if let Err(e) = win::validate_local_exe_path(&path, caller.is_admin) {
+                    return IpcResponse::Error { code: ErrorCode::InvalidRequest, message: e.to_string() };
+                }
+                let key = rules::normalize(&path);
+                match profile_name {
+                    Some(raw) => {
+                        let Some(safe) = Self::sanitize_profile_name(&raw) else {
+                            return IpcResponse::Error {
+                                code: ErrorCode::InvalidRequest,
+                                message: "Invalid saved profile name.".into(),
+                            };
+                        };
+                        if !self.saved_profiles.iter().any(|(n, _)| n.eq_ignore_ascii_case(&safe)) {
+                            return IpcResponse::Error {
+                                code: ErrorCode::InvalidRequest,
+                                message: format!("Saved profile '{safe}' not found."),
+                            };
+                        }
+                        self.settings.app_exits.insert(key, safe);
+                    }
+                    None => {
+                        self.settings.app_exits.remove(&key);
+                    }
+                }
+                self.save_user_settings();
+                // Restart engine smoothly if a new secondary exit tunnel needs to be spun up.
+                if let Some(eng) = &self.engine {
+                    let needed: HashSet<String> = self
+                        .settings
+                        .app_exits
+                        .values()
+                        .filter(|p| {
+                            !(self.settings.use_own_config
+                                && self.config_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(p)))
+                        })
+                        .cloned()
+                        .collect();
+                    if !eng.has_all_secondary_exits(&needed) {
+                        self.ensure_idle_guard();
+                        self.stop_engine();
+                        self.reconcile(Instant::now());
+                    }
+                }
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetDnsFilter { mode } => {
+                self.settings.dns_filter_mode = mode;
+                self.save_user_settings();
+                if let Some(eng) = &self.engine {
+                    eng.update_filtering(self.settings.dns_filter_mode, self.settings.bypass_domains.clone());
+                }
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::SetBypassDomains { domains } => {
+                let cleaned: Vec<String> = domains
+                    .into_iter()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .filter(|d| !d.is_empty() && d.len() <= 128 && d.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'*')))
+                    .take(64)
+                    .collect();
+                self.settings.bypass_domains = cleaned;
+                self.save_user_settings();
+                if let Some(eng) = &self.engine {
+                    eng.update_filtering(self.settings.dns_filter_mode, self.settings.bypass_domains.clone());
+                }
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
+            IpcRequest::ImportProfilePack { profiles } => {
+                if profiles.is_empty() || profiles.len() > 32 {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "Import pack must contain 1 to 32 WireGuard profiles.".into(),
+                    };
+                }
+                let mut imported = 0usize;
+                for (name, text) in profiles {
+                    if text.len() > MAX_CONFIG_TEXT_BYTES {
+                        continue;
+                    }
+                    if let Some(safe) = Self::sanitize_profile_name(&name)
+                        && let Ok(cfg) = WgConfig::parse(&text)
+                        && self.save_named_profile(&safe, &text, cfg).is_ok()
+                    {
+                        imported += 1;
+                    }
+                }
+                if imported == 0 {
+                    return IpcResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "No valid WireGuard .conf files found in import pack.".into(),
+                    };
+                }
+                self.evaluate_home_country_policy();
+                self.reconcile(Instant::now());
+                IpcResponse::State { state: Box::new(self.snapshot()) }
+            }
             IpcRequest::SelectSavedProfile { name } => {
                 let Some(safe) = Self::sanitize_profile_name(&name) else {
                     return IpcResponse::Error {
@@ -1125,8 +1439,10 @@ impl ServiceRuntime {
                 self.invalidate_prep();
                 self.last_error = None;
                 self.settings.use_own_config = true;
-                self.config_name = Some(found_name);
+                self.settings.active_profile_name = Some(found_name.clone());
+                self.config_name = Some(found_name.clone());
                 self.cached_own = Some(cfg);
+                self.sync_active_vault_profile(&found_name);
                 self.save_user_settings();
                 self.evaluate_home_country_policy();
                 self.ensure_idle_guard();
@@ -1142,21 +1458,36 @@ impl ServiceRuntime {
                     };
                 };
                 self.saved_profiles.retain(|(n, _)| !n.eq_ignore_ascii_case(&safe));
+                self.settings.app_exits.retain(|_, v| !v.eq_ignore_ascii_case(&safe));
                 if let Some(dir) = self.user_profiles_dir() {
                     let _ = std::fs::remove_file(dir.join(format!("{safe}.dpapi")));
                 }
-                if self.config_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&safe)) {
+                let deleted_active = self.config_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&safe));
+                if deleted_active {
                     self.config_name = None;
+                    self.settings.active_profile_name = None;
                     self.cached_own = None;
                     if let Some((next_name, next_cfg)) = self.saved_profiles.first().cloned() {
-                        self.config_name = Some(next_name);
+                        self.config_name = Some(next_name.clone());
+                        self.settings.active_profile_name = Some(next_name.clone());
                         self.cached_own = Some(next_cfg);
+                        self.sync_active_vault_profile(&next_name);
                     } else {
                         self.settings.use_own_config = false;
+                        if let Some(vp) = self.user_vault_profile_path() {
+                            let _ = std::fs::remove_file(vp);
+                        }
                     }
+                    self.save_user_settings();
+                    // Immediately stop and reconnect away from the deleted server (B-7 fix).
+                    self.invalidate_prep();
+                    self.ensure_idle_guard();
+                    self.stop_engine();
+                } else {
                     self.save_user_settings();
                 }
                 self.evaluate_home_country_policy();
+                self.reconcile(Instant::now());
                 IpcResponse::State { state: Box::new(self.snapshot()) }
             }
             IpcRequest::ExportRedactedSupport => {
@@ -1212,10 +1543,12 @@ fn run_service_loop(
         }
     };
     let stop_arc = Arc::new(AtomicBool::new(false));
+    let idle_guard_active = Arc::new(AtomicBool::new(false));
     let rt = Arc::new(Mutex::new(ServiceRuntime::new(
         data_root,
         engine::exe_dir(),
         stop_arc.clone(),
+        idle_guard_active.clone(),
     )));
 
     // Create first listening instance with FILE_FLAG_FIRST_PIPE_INSTANCE (C-2).
@@ -1230,11 +1563,13 @@ fn run_service_loop(
         }
     };
 
-    // Optional lightweight WinDivert SOCKET(SNIFF) wakeup thread with clean shutdown handle (L-1).
+    // Optional lightweight WinDivert SOCKET(SNIFF) wakeup thread (B-12 fix):
+    // skips all mutex locking & process queries when tunnel is already active or off.
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     let sock_handle_slot: Arc<Mutex<Option<Arc<Divert>>>> = Arc::new(Mutex::new(None));
     let rt_sock = rt.clone();
     let stop_sock = stop_arc.clone();
+    let idle_sock = idle_guard_active.clone();
     let slot_sock = sock_handle_slot.clone();
     let sock_thread = std::thread::Builder::new().name("socket-wake".into()).spawn(move || {
         let wd_dir = rt_sock.lock().unwrap().windivert_dir.clone();
@@ -1252,17 +1587,38 @@ fn run_service_loop(
         *slot_sock.lock().unwrap() = Some(handle.clone());
         let mut addr = Address::default();
         let mut dummy = [0u8; 64];
+        let mut last_wake = Instant::now() - Duration::from_secs(10);
+        let mut pid_paths: std::collections::HashMap<u32, (u64, PathBuf)> = std::collections::HashMap::new();
         while !stop_sock.load(Ordering::Relaxed) {
             if handle.recv(&mut dummy, &mut addr).is_err() {
                 break;
             }
+            // Fast path: 0 locks and 0 syscalls whenever idle guard is NOT armed.
+            if !idle_sock.load(Ordering::Acquire) {
+                continue;
+            }
+            // Debounce wakeups to at most 4 Hz so bursty launches don't thrash process scans.
+            if last_wake.elapsed() < Duration::from_millis(250) {
+                continue;
+            }
             let pid = addr.socket_process_id();
-            if let Some(path) = win::process_path(pid) {
+            let path = if let Some((ct, p)) = win::process_identity(pid) {
+                if pid_paths.len() > 2048 {
+                    pid_paths.clear();
+                }
+                pid_paths.insert(pid, (ct, p.clone()));
+                Some(p)
+            } else {
+                None
+            };
+            if let Some(path) = path {
                 let matched = {
                     let guard = rt_sock.lock().unwrap();
-                    AppRules::new(&guard.settings.apps).matches(&path)
+                    guard.engine.is_none()
+                        && AppRules::new(&guard.effective_apps()).matches(&path)
                 };
                 if matched {
+                    last_wake = Instant::now();
                     let _ = wake_tx.send(());
                 }
             }
@@ -1345,7 +1701,6 @@ fn run_service_loop(
     });
 
     // Main reconcile loop (including sleep/wake & Wi-Fi <-> Ethernet roam recovery).
-    let mut sys = sysinfo::System::new();
     let mut last_local_ip = detect_default_local_ipv4();
     let mut last_roam_check = Instant::now();
     while !stop.load(Ordering::Relaxed) && !stop_arc.load(Ordering::Relaxed) {
@@ -1369,7 +1724,7 @@ fn run_service_loop(
                 guard.stop_engine();
                 guard.verified_origin = None;
             }
-            guard.scan_running_selected(&mut sys);
+            guard.scan_running_selected();
             guard.reconcile(Instant::now());
         }
         let _ = wake_rx.recv_timeout(Duration::from_secs(1));

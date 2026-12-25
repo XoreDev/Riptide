@@ -20,6 +20,7 @@
 
 use crate::receipts::{DecisionReceipt, RulePreview};
 use crate::rehearsal::{ProposedRuleChange, RehearsalReport};
+use crate::rules::{DnsFilterMode, SplitMode};
 use crate::state::{OverrideMode, ServiceState};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,31 @@ pub enum IpcRequest {
     SetStartupOptions {
         run_on_startup: bool,
         start_minimized: bool,
+    },
+    SetNetworkOptions {
+        per_app_dns: bool,
+        bypass_lan: bool,
+        instant_socket_handoff: bool,
+    },
+    SetSplitMode {
+        mode: SplitMode,
+    },
+    SetAppPaused {
+        path: PathBuf,
+        paused: bool,
+    },
+    SetAppExit {
+        path: PathBuf,
+        profile_name: Option<String>,
+    },
+    SetDnsFilter {
+        mode: DnsFilterMode,
+    },
+    SetBypassDomains {
+        domains: Vec<String>,
+    },
+    ImportProfilePack {
+        profiles: Vec<(String, String)>,
     },
     SelectSavedProfile {
         name: String,
@@ -230,6 +256,13 @@ pub fn authorize_request(
         | IpcRequest::SetAvoidHomeCountry { .. }
         | IpcRequest::SetShowIndividualProcesses { .. }
         | IpcRequest::SetStartupOptions { .. }
+        | IpcRequest::SetNetworkOptions { .. }
+        | IpcRequest::SetSplitMode { .. }
+        | IpcRequest::SetAppPaused { .. }
+        | IpcRequest::SetAppExit { .. }
+        | IpcRequest::SetDnsFilter { .. }
+        | IpcRequest::SetBypassDomains { .. }
+        | IpcRequest::ImportProfilePack { .. }
         | IpcRequest::SelectSavedProfile { .. }
         | IpcRequest::DeleteSavedProfile { .. }
         | IpcRequest::ExportRedactedSupport

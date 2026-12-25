@@ -1,8 +1,9 @@
 //! WireGuard `.conf` parser (the format exported by wg-quick and VPN providers).
 
+use crate::obfuscation::AwgParams;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cidr {
@@ -37,9 +38,18 @@ impl Cidr {
         let mask = u32::MAX << (32 - self.prefix as u32);
         (u32::from(net) & mask) == (u32::from(ip) & mask)
     }
+
+    pub fn contains_v6(&self, ip: Ipv6Addr) -> bool {
+        let IpAddr::V6(net) = self.addr else { return false };
+        if self.prefix == 0 {
+            return true;
+        }
+        let mask = u128::MAX << (128 - self.prefix as u32);
+        (u128::from(net) & mask) == (u128::from(ip) & mask)
+    }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WgConfig {
     pub private_key: [u8; 32],
     pub addresses: Vec<Cidr>,
@@ -51,6 +61,33 @@ pub struct WgConfig {
     pub endpoint: String,
     pub allowed_ips: Vec<Cidr>,
     pub persistent_keepalive: Option<u16>,
+    /// Optional AmneziaWG DPI obfuscation parameters (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1`-`H4`).
+    pub awg: Option<AwgParams>,
+}
+
+impl std::fmt::Debug for WgConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgConfig")
+            .field("private_key", &"[REDACTED]")
+            .field("addresses", &self.addresses)
+            .field("dns", &self.dns)
+            .field("mtu", &self.mtu)
+            .field("peer_public_key", &"[PUBLIC_KEY]")
+            .field("preshared_key", &self.preshared_key.map(|_| "[REDACTED]"))
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .finish()
+    }
+}
+
+impl Drop for WgConfig {
+    fn drop(&mut self) {
+        crate::vault::zeroize_bytes(&mut self.private_key);
+        if let Some(ref mut psk) = self.preshared_key {
+            crate::vault::zeroize_bytes(psk);
+        }
+    }
 }
 
 fn key(s: &str, what: &str) -> Result<[u8; 32]> {
@@ -77,6 +114,8 @@ impl WgConfig {
         let mut endpoint = None;
         let mut allowed_ips = Vec::new();
         let mut persistent_keepalive = None;
+        let mut awg = AwgParams::default();
+        let mut has_awg = false;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split(['#', ';']).next().unwrap_or("").trim();
@@ -113,6 +152,15 @@ impl WgConfig {
                     }
                 }
                 ("interface", "mtu") => mtu = Some(v.parse().context("bad MTU")?),
+                ("interface", "jc") => { awg.jc = v.parse().context("bad Jc")?; has_awg = true; }
+                ("interface", "jmin") => { awg.jmin = v.parse().context("bad Jmin")?; has_awg = true; }
+                ("interface", "jmax") => { awg.jmax = v.parse().context("bad Jmax")?; has_awg = true; }
+                ("interface", "s1") => { awg.s1 = v.parse().context("bad S1")?; has_awg = true; }
+                ("interface", "s2") => { awg.s2 = v.parse().context("bad S2")?; has_awg = true; }
+                ("interface", "h1") => { awg.h1 = v.parse().context("bad H1")?; has_awg = true; }
+                ("interface", "h2") => { awg.h2 = v.parse().context("bad H2")?; has_awg = true; }
+                ("interface", "h3") => { awg.h3 = v.parse().context("bad H3")?; has_awg = true; }
+                ("interface", "h4") => { awg.h4 = v.parse().context("bad H4")?; has_awg = true; }
                 ("peer", "publickey") => peer_public_key = Some(key(v, "PublicKey")?),
                 ("peer", "presharedkey") => preshared_key = Some(key(v, "PresharedKey")?),
                 ("peer", "endpoint") => endpoint = Some(v.to_string()),
@@ -130,6 +178,12 @@ impl WgConfig {
             }
         }
 
+        let awg_opt = if has_awg && awg.is_active() {
+            awg.validate()?;
+            Some(awg)
+        } else {
+            None
+        };
         let cfg = WgConfig {
             private_key: private_key.context("[Interface] PrivateKey missing")?,
             addresses,
@@ -140,6 +194,7 @@ impl WgConfig {
             endpoint: endpoint.context("[Peer] Endpoint missing")?,
             allowed_ips,
             persistent_keepalive,
+            awg: awg_opt,
         };
         if cfg.tunnel_ipv4().is_none() {
             bail!("[Interface] Address has no IPv4 address (v1 tunnels IPv4 only)");
@@ -157,6 +212,13 @@ impl WgConfig {
         })
     }
 
+    pub fn tunnel_ipv6(&self) -> Option<Ipv6Addr> {
+        self.addresses.iter().find_map(|c| match c.addr {
+            IpAddr::V6(a) => Some(a),
+            _ => None,
+        })
+    }
+
     pub fn dns_ipv4(&self) -> Option<Ipv4Addr> {
         self.dns.iter().find_map(|d| match d {
             IpAddr::V4(a) => Some(*a),
@@ -167,6 +229,11 @@ impl WgConfig {
     /// True when traffic to `ip` belongs in the tunnel per AllowedIPs.
     pub fn allows_v4(&self, ip: Ipv4Addr) -> bool {
         self.allowed_ips.iter().any(|c| c.contains_v4(ip))
+    }
+
+    /// True when IPv6 traffic to `ip` belongs in the tunnel per AllowedIPs.
+    pub fn allows_v6(&self, ip: Ipv6Addr) -> bool {
+        self.allowed_ips.iter().any(|c| c.contains_v6(ip))
     }
 
     /// Resolve the endpoint to an IPv4 socket address.
@@ -230,5 +297,16 @@ PersistentKeepalive = 25
         assert!(WgConfig::parse(&v6).is_err());
         let two = format!("{SAMPLE}\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n");
         assert!(WgConfig::parse(&two).is_err());
+    }
+
+    #[test]
+    fn debug_redacts_private_key_and_drop_zeroizes_material() {
+        let c = WgConfig::parse(SAMPLE).unwrap();
+        let dbg = format!("{c:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&format!("{:?}", c.private_key[0..4].to_vec())));
+        let mut raw = c.private_key;
+        crate::vault::zeroize_bytes(&mut raw);
+        assert!(raw.iter().all(|&b| b == 0));
     }
 }

@@ -642,10 +642,60 @@ const TCP_TABLE_OWNER_PID_ALL: i32 = 5;
 const UDP_TABLE_OWNER_PID: i32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
+#[repr(C)]
+struct MibTcpRow {
+    state: u32,
+    local_addr: u32,
+    local_port: u32,
+    remote_addr: u32,
+    remote_port: u32,
+}
+
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
     fn GetExtendedTcpTable(t: *mut c_void, size: *mut u32, order: i32, af: u32, class: i32, reserved: u32) -> u32;
     fn GetExtendedUdpTable(t: *mut c_void, size: *mut u32, order: i32, af: u32, class: i32, reserved: u32) -> u32;
+    fn SetTcpEntry(row: *const MibTcpRow) -> u32;
+}
+
+/// Gracefully reset established public IPv4 TCP sockets owned by `pids` via
+/// `SetTcpEntry(MIB_TCP_STATE_DELETE_TCB)` so already-open apps (Chrome,
+/// Discord, Spotify) immediately migrate into/out of the VPN without restarting.
+/// Never touches loopback (`127.0.0.0/8`) or RFC1918 LAN sockets.
+pub fn reset_tcp_connections_for_pids(pids: &[u32]) -> usize {
+    if pids.is_empty() {
+        return 0;
+    }
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
+    let mut table = OwnerTable::default();
+    let Some(t) = table.fetch(Proto::Tcp, AF_INET) else {
+        return 0;
+    };
+    let n = *t.first().unwrap_or(&0) as usize;
+    let mut closed = 0usize;
+    for r in t[1..].chunks_exact(6).take(n) {
+        let state = r[0];
+        let pid = r[5];
+        if state != MIB_TCP_STATE_ESTAB || !pids.contains(&pid) {
+            continue;
+        }
+        let remote = Ipv4Addr::from(u32::from_be(r[3]));
+        if remote.is_loopback() || remote.is_private() || remote.is_link_local() {
+            continue;
+        }
+        let row = MibTcpRow {
+            state: MIB_TCP_STATE_DELETE_TCB,
+            local_addr: r[1],
+            local_port: r[2],
+            remote_addr: r[3],
+            remote_port: r[4],
+        };
+        if unsafe { SetTcpEntry(&row) } == 0 {
+            closed += 1;
+        }
+    }
+    closed
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -884,6 +934,11 @@ impl FlowOwnerIndex {
         } else if info.event == EVENT_FLOW_DELETED {
             if let (Some(lip), Some(rip)) = (info.local_v4, info.remote_v4) {
                 self.v4_exact.remove(&(info.protocol, lip, info.local_port, rip, info.remote_port));
+                if info.protocol == crate::packet::PROTO_UDP
+                    && self.v4_udp_local.get(&(info.protocol, info.local_port)) == Some(&info.pid)
+                {
+                    self.v4_udp_local.remove(&(info.protocol, info.local_port));
+                }
             } else {
                 self.v6_ports.remove(&(info.protocol, info.local_port));
             }
@@ -1393,6 +1448,31 @@ mod tests {
         del.event = EVENT_FLOW_DELETED;
         idx.apply(del);
         assert_eq!(idx.lookup_v4(6, (Ipv4Addr::new(192, 168, 1, 20), 51234), (Ipv4Addr::new(1, 1, 1, 1), 443)), None);
+
+        // UDP local port fallback must also clean up on EVENT_FLOW_DELETED (B-13).
+        let mut udp_info = info;
+        udp_info.protocol = crate::packet::PROTO_UDP;
+        udp_info.local_port = 55000;
+        idx.apply(udp_info);
+        assert_eq!(
+            idx.lookup_v4(
+                crate::packet::PROTO_UDP,
+                (Ipv4Addr::new(192, 168, 1, 20), 55000),
+                (Ipv4Addr::new(8, 8, 8, 8), 443)
+            ),
+            Some(4242)
+        );
+        let mut udp_del = udp_info;
+        udp_del.event = EVENT_FLOW_DELETED;
+        idx.apply(udp_del);
+        assert_eq!(
+            idx.lookup_v4(
+                crate::packet::PROTO_UDP,
+                (Ipv4Addr::new(192, 168, 1, 20), 55000),
+                (Ipv4Addr::new(8, 8, 8, 8), 443)
+            ),
+            None
+        );
     }
 
     #[test]

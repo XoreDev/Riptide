@@ -10,6 +10,7 @@ mod apps;
 mod globe;
 mod gui;
 mod icons;
+mod prefs;
 mod startup;
 mod theme;
 mod widgets;
@@ -106,8 +107,11 @@ fn main() {
         }
         return;
     }
+    let saved_prefs = prefs::UiPrefs::load_default();
     let mut demo: Option<gui::DemoScenario> = None;
-    let mut initial_theme = theme::ThemeMode::Dark;
+    let mut initial_theme = saved_prefs.theme_mode;
+    let mut initial_accent = saved_prefs.accent_preset;
+    let mut theme_overridden = false;
     let mut zoom: f32 = 1.0;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -123,6 +127,7 @@ fn main() {
                 };
             }
             "--theme" => {
+                theme_overridden = true;
                 initial_theme = match it.next().as_deref() {
                     Some("light") => theme::ThemeMode::Light,
                     Some("hc") | Some("high-contrast") => theme::ThemeMode::HighContrast,
@@ -137,6 +142,10 @@ fn main() {
             _ => {}
         }
     }
+    if demo.is_some() && !theme_overridden {
+        initial_theme = theme::ThemeMode::Dark;
+        initial_accent = theme::AccentPreset::OceanCobalt;
+    }
     // Single-instance lock applies to live user windows (allow parallel --demo captures).
     let _guard = if demo.is_none() {
         match acquire_single_instance() {
@@ -147,7 +156,7 @@ fn main() {
         None
     };
 
-    if let Err(e) = gui::run(demo, initial_theme, zoom) {
+    if let Err(e) = gui::run(demo, initial_theme, initial_accent, zoom) {
         eprintln!("{e}");
     }
 }

@@ -51,6 +51,16 @@ impl ExitLocation {
     }
 }
 
+/// Clickable saved server pin rendered directly on the 3D globe for 1-click country switching.
+#[derive(Clone, Debug)]
+pub struct SavedServerPin {
+    pub profile_name: String,
+    pub label: String,
+    pub lat_deg: f32,
+    pub lon_deg: f32,
+    pub active: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct RouteArc {
     pub origin: Option<GeoPoint>,
@@ -130,6 +140,63 @@ impl GlobeView {
     pub fn project(&self, lat_deg: f32, lon_deg: f32) -> Option<(f32, f32)> {
         let [x, y, z] = self.to_camera_xyz(lat_deg, lon_deg);
         if z < 0.0 { None } else { Some((x, y)) }
+    }
+
+    /// Paint the interactive offline Earth globe into `ui`, including clickable
+    /// pins for any saved `.conf` server locations.
+    /// Returns `(clicked_arc_idx, clicked_saved_profile_name)`.
+    pub fn show_with_pins(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Palette,
+        routes: &[RouteArc],
+        saved_pins: &[SavedServerPin],
+        height: f32,
+    ) -> (Option<usize>, Option<String>) {
+        let clicked_arc = self.show(ui, pal, routes, height);
+        let mut clicked_profile = None;
+        if !saved_pins.is_empty() {
+            let rect = ui.min_rect();
+            let center = rect.center();
+            let radius = (rect.width().min(rect.height()) * 0.44 * self.zoom).max(52.0);
+            let painter = ui.painter_at(rect);
+            let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+            let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
+
+            for pin in saved_pins {
+                if pin.active {
+                    continue;
+                }
+                if let Some((nx, ny)) = self.project(pin.lat_deg, pin.lon_deg) {
+                    let p = Pos2::new(center.x + nx * radius, center.y + ny * radius);
+                    let hovered = pointer_pos.is_some_and(|mp| mp.distance(p) <= 13.0);
+                    let col = if hovered { pal.accent_text } else { pal.accent };
+                    painter.circle_filled(p, if hovered { 5.2 } else { 3.8 }, col);
+                    painter.circle_stroke(p, if hovered { 8.5 } else { 6.2 }, Stroke::new(1.2, pal.surface));
+                    if hovered || self.zoom >= 1.35 {
+                        let galley = painter.layout_no_wrap(
+                            pin.label.clone(),
+                            egui::FontId::proportional(10.5),
+                            pal.text_primary,
+                        );
+                        let lbl_pos = p + Vec2::new(8.0, -galley.size().y * 0.5 - 2.0);
+                        let lbl_rect = Rect::from_min_size(lbl_pos, galley.size() + Vec2::new(8.0, 4.0));
+                        painter.rect_filled(lbl_rect, CornerRadius::same(5), pal.surface);
+                        painter.rect_stroke(
+                            lbl_rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0, col),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(lbl_pos + Vec2::new(4.0, 2.0), galley, pal.text_primary);
+                    }
+                    if hovered && primary_clicked {
+                        clicked_profile = Some(pin.profile_name.clone());
+                    }
+                }
+            }
+        }
+        (clicked_arc, clicked_profile)
     }
 
     /// Paint the interactive offline Earth globe into `ui`. Supports pointer drag
@@ -274,6 +341,19 @@ impl GlobeView {
                         prev = Some(pos);
                     } else {
                         prev = None;
+                    }
+                }
+                // Subtle animated pulse dot traveling along active protected geodesic arcs.
+                if r.is_protected && pts.len() >= 4 {
+                    let phase = ((ui.input(|i| i.time) * 0.45) % 1.0) as f32;
+                    let idx_f = phase * (pts.len() - 1) as f32;
+                    let p_idx = (idx_f as usize).min(pts.len() - 1);
+                    let (plat, plon) = pts[p_idx];
+                    if let Some((nx, ny)) = self.project(plat, plon) {
+                        let lift = 1.0 + 0.065 * (PI * phase).sin();
+                        let pos = Pos2::new(center.x + nx * radius * lift, center.y + ny * radius * lift);
+                        painter.circle_filled(pos, 3.2, Color32::WHITE);
+                        painter.circle_stroke(pos, 6.0, Stroke::new(1.2, arc_color));
                     }
                 }
                 if let Some((nx, ny)) = self.project(orig.lat_deg, orig.lon_deg) {

@@ -3,9 +3,12 @@
 
 use crate::config::WgConfig;
 use crate::lineage::{DEFAULT_EXCLUDED_HELPERS, MAX_LINEAGE_DEPTH};
+use crate::multi_exit::ExitSummary;
+use crate::obfuscation::AwgParams;
 use crate::packet::{self, SplitScratch, PROTO_TCP, PROTO_UDP};
+use crate::pmtud;
 use crate::router::{Action, Owners, Router, RouterConfig};
-use crate::rules::AppRules;
+use crate::rules::{self, AppRules, DnsFilterMode, SplitMode};
 use crate::scheduler::{OutboundScheduler, TrafficClass};
 use crate::win::{
     self, Address, Divert, FlowOwnerIndex, OwnerTable, Proto, WinDivertLib, FLAG_RECV_ONLY,
@@ -17,7 +20,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -46,33 +49,136 @@ pub struct Stats {
     pub last_error: Option<String>,
     pub endpoint: Option<SocketAddr>,
     pub tunnel_ip: Option<Ipv4Addr>,
+    pub effective_mtu: u16,
+    /// Cumulative per-app `(app_name, tx_bytes, rx_bytes)` for live sidebar speed meters.
+    pub app_bytes: Vec<(String, u64, u64)>,
+}
+
+/// Secondary WireGuard peer exit specification for live multi-exit per-app routing.
+#[derive(Clone)]
+pub struct SecondaryExitSpec {
+    pub name: String,
+    pub cfg: WgConfig,
+}
+
+/// Complete engine launch options supporting Multi-Exit, Inverse Split, DNS/SNI filtering.
+#[derive(Clone)]
+pub struct EngineOptions {
+    pub primary_name: String,
+    pub rules: AppRules,
+    pub split_mode: SplitMode,
+    pub tunnel_dns: bool,
+    pub per_app_dns: bool,
+    pub bypass_lan: bool,
+    pub protect_child_processes: bool,
+    pub voice_priority_apps: Vec<String>,
+    pub dns_filter_mode: DnsFilterMode,
+    pub bypass_domains: Vec<String>,
+    /// Secondary named WireGuard exits (e.g., Chrome -> NL, Discord -> DE).
+    pub secondary_exits: Vec<SecondaryExitSpec>,
+    /// Normalized app rule path -> secondary exit name.
+    pub app_exits: std::collections::BTreeMap<String, String>,
+}
+
+/// Returns true for Windows system binaries, anti-cheat drivers/helpers, or
+/// SplitVPN's own executables that must NEVER be forced into Exclude-mode VPN.
+pub fn is_system_or_protected_helper(path: &Path) -> bool {
+    let lower = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let sys_root = std::env::var("SystemRoot")
+        .unwrap_or_else(|_| r"c:\windows".into())
+        .to_ascii_lowercase();
+    if lower.starts_with(&format!("{sys_root}\\"))
+        || lower.contains(r"\windows defender\")
+        || lower.contains(r"\microsoft\windows defender\")
+    {
+        return true;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.starts_with("splitvpn") {
+        return true;
+    }
+    DEFAULT_EXCLUDED_HELPERS.iter().any(|h| h.eq_ignore_ascii_case(&name))
 }
 
 #[derive(Clone)]
 struct LivePolicy {
     rules: Arc<AppRules>,
+    split_mode: SplitMode,
     protect_child_processes: bool,
     voice_apps_lower: HashSet<String>,
     excluded_helpers_lower: HashSet<String>,
+    /// Normalized exe path -> secondary exit index (`1..=N`); absent = primary exit `0`.
+    app_exit_indices: HashMap<String, usize>,
 }
 
 impl LivePolicy {
-    fn new(rules: AppRules, protect_child_processes: bool, voice_priority_apps: &[String]) -> Self {
+    fn new(
+        rules: AppRules,
+        split_mode: SplitMode,
+        protect_child_processes: bool,
+        voice_priority_apps: &[String],
+        app_exit_indices: HashMap<String, usize>,
+    ) -> Self {
         Self {
             rules: Arc::new(rules),
+            split_mode,
             protect_child_processes,
             voice_apps_lower: voice_priority_apps.iter().map(|s| s.to_ascii_lowercase()).collect(),
             excluded_helpers_lower: DEFAULT_EXCLUDED_HELPERS.iter().map(|s| (*s).to_string()).collect(),
+            app_exit_indices,
+        }
+    }
+}
+
+/// Isolated secondary WireGuard peer tunnel for concurrent multi-exit per-app routing.
+struct SecondaryPeer {
+    name: String,
+    tunn: Mutex<Tunn>,
+    router: Mutex<Router>,
+    sock: UdpSocket,
+    endpoint: SocketAddr,
+    mtu: AtomicU16,
+    awg: Option<AwgParams>,
+    tx_sched: Mutex<OutboundScheduler<(Vec<u8>, u32)>>,
+    tx_cv: Condvar,
+}
+
+impl SecondaryPeer {
+    fn send_udp(&self, data: &[u8]) {
+        if let Some(awg) = self.awg {
+            let mut scratch = Vec::with_capacity(data.len() + 64);
+            let wire = awg.transform_outbound(data, &mut scratch);
+            let _ = self.sock.send_to(wire, self.endpoint);
+        } else {
+            let _ = self.sock.send_to(data, self.endpoint);
+        }
+    }
+
+    fn send_awg_junk(&self) {
+        if let Some(awg) = self.awg {
+            for pkt in awg.generate_junk_packets() {
+                let _ = self.sock.send_to(&pkt, self.endpoint);
+            }
         }
     }
 }
 
 struct Shared {
+    primary_name: String,
     tunn: Mutex<Tunn>,
     router: Mutex<Router>,
     sock: UdpSocket,
     endpoint: SocketAddr,
-    mtu: usize,
+    /// Effective tunnel MTU (dynamically raised up to 1420 via PMTUD when path supports it).
+    mtu: AtomicU16,
+    /// Optional AmneziaWG DPI obfuscation (zero overhead when None).
+    awg: Option<AwgParams>,
+    /// Concurrent secondary WireGuard peer exits (1..=N) for per-app multi-country routing.
+    secondary_peers: Vec<Arc<SecondaryPeer>>,
+    secondary_name_to_idx: HashMap<String, usize>,
     inject: Divert,
     capture: Divert,
     flow_track: Option<Divert>,
@@ -103,8 +209,22 @@ impl Shared {
     }
 
     fn send_udp(&self, data: &[u8]) {
-        if let Err(e) = self.sock.send_to(data, self.endpoint) {
+        if let Some(awg) = self.awg {
+            let mut scratch = Vec::with_capacity(data.len() + 64);
+            let wire = awg.transform_outbound(data, &mut scratch);
+            if let Err(e) = self.sock.send_to(wire, self.endpoint) {
+                self.error(format!("send to peer: {e}"));
+            }
+        } else if let Err(e) = self.sock.send_to(data, self.endpoint) {
             self.error(format!("send to peer: {e}"));
+        }
+    }
+
+    fn send_awg_junk(&self) {
+        if let Some(awg) = self.awg {
+            for pkt in awg.generate_junk_packets() {
+                let _ = self.sock.send_to(&pkt, self.endpoint);
+            }
         }
     }
 }
@@ -115,12 +235,13 @@ struct CachedPidDecision {
     selected: bool,
     app_name: String,
     is_voice: bool,
+    exit_idx: usize,
 }
 
-/// Resolves socket owners to `(selected, app_name, is_voice)`:
+/// Resolves socket owners to `(selected, app_name, is_voice, exit_idx)`:
 /// - Prefers O(1) `WINDIVERT_LAYER_FLOW` index (S5) with `OwnerTable` fallback.
 /// - Keyed by `(pid, creation_time)` so OS PID recycling causes 0% misattribution.
-/// - Evaluates timestamp-verified ancestor lineage when `protect_child_processes` is on.
+/// - Supports both Include mode and Inverse Exclude mode + per-app multi-exit pinning.
 struct OsOwners {
     flow_index: Arc<Shared>,
     table: OwnerTable,
@@ -129,6 +250,7 @@ struct OsOwners {
     pid_cache: HashMap<u32, CachedPidDecision>,
     last_app: Option<String>,
     last_voice: bool,
+    last_exit_idx: usize,
 }
 
 impl OsOwners {
@@ -141,15 +263,15 @@ impl OsOwners {
         }
     }
 
-    fn resolve_pid(&mut self, pid: u32) -> (bool, Option<String>, bool) {
+    fn resolve_pid(&mut self, pid: u32) -> (bool, Option<String>, bool, usize) {
         self.sync_policy();
         let Some((ct, parent_pid, path)) = win::process_identity_with_parent(pid) else {
-            return (false, None, false);
+            return (false, None, false, 0);
         };
         if let Some(hit) = self.pid_cache.get(&pid)
             && hit.creation_time == ct
         {
-            return (hit.selected, Some(hit.app_name.clone()), hit.is_voice);
+            return (hit.selected, Some(hit.app_name.clone()), hit.is_voice, hit.exit_idx);
         }
 
         let app_name = path
@@ -157,10 +279,16 @@ impl OsOwners {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "App".into());
         let app_lower = app_name.to_ascii_lowercase();
-        let mut selected = self.policy.rules.matches(&path);
+        let norm_path = rules::normalize(&path);
+        let mut exit_idx = self.policy.app_exit_indices.get(&norm_path).copied().unwrap_or(0);
+        let mut selected = match self.policy.split_mode {
+            SplitMode::Include => self.policy.rules.matches(&path),
+            SplitMode::Exclude => !is_system_or_protected_helper(&path) && !self.policy.rules.matches(&path),
+        };
 
-        // Live timestamp-verified parent-launcher inheritance (skipping anti-cheat/crash helpers).
+        // Live timestamp-verified parent-launcher inheritance (Include mode; skipping anti-cheat/crash helpers).
         if !selected
+            && self.policy.split_mode == SplitMode::Include
             && self.policy.protect_child_processes
             && !self.policy.excluded_helpers_lower.contains(&app_lower)
         {
@@ -182,6 +310,14 @@ impl OsOwners {
                 }
                 if self.policy.rules.matches(&p_path) {
                     selected = true;
+                    if exit_idx == 0 {
+                        exit_idx = self
+                            .policy
+                            .app_exit_indices
+                            .get(&rules::normalize(&p_path))
+                            .copied()
+                            .unwrap_or(0);
+                    }
                     break;
                 }
                 child_ct = p_ct;
@@ -200,9 +336,20 @@ impl OsOwners {
                 selected,
                 app_name: app_name.clone(),
                 is_voice,
+                exit_idx,
             },
         );
-        (selected, Some(app_name), is_voice)
+        (selected, Some(app_name), is_voice, exit_idx)
+    }
+
+    fn lookup_exit_v4(&mut self, p: u8, local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16)) -> Option<usize> {
+        let from_flow = self.flow_index.flow_index.lock().unwrap().lookup_v4(p, local, remote);
+        let pid = from_flow.or_else(|| self.table.pid_v4(proto(p)?, local, remote))?;
+        let (sel, name, voice, exit_idx) = self.resolve_pid(pid);
+        self.last_app = name;
+        self.last_voice = voice;
+        self.last_exit_idx = exit_idx;
+        sel.then_some(exit_idx)
     }
 }
 
@@ -228,20 +375,23 @@ impl Owners for OsOwners {
             self.last_app = Some("SplitVPN Check".into());
             return Some(true);
         }
-        let (sel, name, voice) = self.resolve_pid(pid);
+        let (sel, name, voice, exit_idx) = self.resolve_pid(pid);
         self.last_app = name;
         self.last_voice = voice;
+        self.last_exit_idx = exit_idx;
         Some(sel)
     }
 
     fn selected_v6(&mut self, p: u8, local_port: u16) -> Option<bool> {
         self.last_app = None;
         self.last_voice = false;
+        self.last_exit_idx = 0;
         let from_flow = self.flow_index.flow_index.lock().unwrap().lookup_v6(p, local_port);
         let pid = from_flow.or_else(|| self.table.pid_v6(proto(p)?, local_port))?;
-        let (sel, name, voice) = self.resolve_pid(pid);
+        let (sel, name, voice, exit_idx) = self.resolve_pid(pid);
         self.last_app = name;
         self.last_voice = voice;
+        self.last_exit_idx = exit_idx;
         Some(sel)
     }
 
@@ -298,10 +448,21 @@ pub struct Engine {
 
 /// Every outbound IPv4/IPv6 TCP/UDP packet except our own traffic to the peer.
 pub fn capture_filter(ep_ip: Ipv4Addr, ep_port: u16) -> String {
-    format!(
-        "outbound and !loopback and (ip or ipv6) and (tcp or udp) and \
-         (ipv6 or !udp or udp.DstPort != {ep_port} or ip.DstAddr != {ep_ip})"
-    )
+    capture_filter_multi(&[(ep_ip, ep_port)])
+}
+
+/// Every outbound IPv4/IPv6 TCP/UDP packet except our own traffic to any active
+/// WireGuard peer endpoint (supports 1..=N concurrent Multi-Exit tunnels).
+pub fn capture_filter_multi(endpoints: &[(Ipv4Addr, u16)]) -> String {
+    let mut filter = String::from("outbound and !loopback and (ip or ipv6) and (tcp or udp)");
+    for &(ep_ip, ep_port) in endpoints {
+        use std::fmt::Write;
+        let _ = write!(
+            filter,
+            " and (ipv6 or !udp or udp.DstPort != {ep_port} or ip.DstAddr != {ep_ip})"
+        );
+    }
+    filter
 }
 
 pub fn exe_dir() -> PathBuf {
@@ -324,6 +485,27 @@ impl Engine {
         voice_priority_apps: &[String],
         windivert_dir: &Path,
     ) -> Result<Engine> {
+        Self::start_advanced(
+            cfg,
+            EngineOptions {
+                primary_name: "Primary".into(),
+                rules,
+                split_mode: SplitMode::Include,
+                tunnel_dns,
+                per_app_dns: true,
+                bypass_lan: true,
+                protect_child_processes,
+                voice_priority_apps: voice_priority_apps.to_vec(),
+                dns_filter_mode: DnsFilterMode::Off,
+                bypass_domains: Vec::new(),
+                secondary_exits: Vec::new(),
+                app_exits: std::collections::BTreeMap::new(),
+            },
+            windivert_dir,
+        )
+    }
+
+    pub fn start_advanced(cfg: &WgConfig, opts: EngineOptions, windivert_dir: &Path) -> Result<Engine> {
         if !win::is_elevated() {
             anyhow::bail!("splitvpn must run as administrator");
         }
@@ -331,8 +513,23 @@ impl Engine {
         let tunnel_ip = cfg.tunnel_ipv4().context("no IPv4 tunnel address")?;
         let IpAddr::V4(ep_ip) = endpoint.ip() else { unreachable!() };
 
+        // Resolve all secondary exits first so WinDivert capture excludes every peer UDP socket.
+        let mut all_endpoints = vec![(ep_ip, endpoint.port())];
+        let mut resolved_secondary = Vec::new();
+        for spec in opts.secondary_exits.into_iter().take(6) {
+            if let Ok(sec_ep) = spec.cfg.resolve_endpoint()
+                && let IpAddr::V4(sec_ip) = sec_ep.ip()
+                && let Some(sec_tun_ip) = spec.cfg.tunnel_ipv4()
+            {
+                if !all_endpoints.contains(&(sec_ip, sec_ep.port())) {
+                    all_endpoints.push((sec_ip, sec_ep.port()));
+                }
+                resolved_secondary.push((spec.name, spec.cfg, sec_ep, sec_tun_ip));
+            }
+        }
+
         let lib = Arc::new(WinDivertLib::load(windivert_dir)?);
-        let filter = capture_filter(ep_ip, endpoint.port());
+        let filter = capture_filter_multi(&all_endpoints);
         lib.check_filter(&filter)?;
         let capture = Divert::open(lib.clone(), &filter, 0, 0)?;
         let _ = capture.set_param(PARAM_QUEUE_LENGTH, 16_384);
@@ -364,20 +561,98 @@ impl Engine {
         );
 
         let allowed = cfg.clone();
-        let router = Router::new(RouterConfig {
+        // Enable native Dual-Stack IPv6 tunneling when profile assigns an IPv6 address & ::/0 route.
+        let tun_v6 = cfg
+            .tunnel_ipv6()
+            .filter(|_| cfg.allows_v6(std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)));
+        let effective_mtu = if cfg.mtu < 1420 {
+            pmtud::discover_local_path_mtu(endpoint, cfg.mtu, 1420)
+        } else {
+            cfg.mtu
+        };
+        let mut router = Router::new(RouterConfig {
             tunnel_ip,
-            dns: if tunnel_dns { cfg.dns_ipv4() } else { None },
-            mtu: cfg.mtu,
+            dns: if opts.tunnel_dns { cfg.dns_ipv4() } else { None },
+            mtu: effective_mtu,
             allows: Box::new(move |ip| allowed.allows_v4(ip)),
-        });
+        })
+        .with_lan_bypass(opts.bypass_lan)
+        .with_per_app_dns(if opts.per_app_dns { cfg.dns_ipv4() } else { None })
+        .with_tunnel_ipv6(tun_v6);
+        router.set_dns_filter(opts.dns_filter_mode);
+        router.set_bypass_domains(opts.bypass_domains.clone());
 
-        let initial_policy = LivePolicy::new(rules, protect_child_processes, voice_priority_apps);
+        // Build concurrent secondary peers for per-app multi-exit routing.
+        let mut secondary_peers = Vec::new();
+        let mut secondary_name_to_idx = HashMap::new();
+        for (name, sec_cfg, sec_ep, sec_tun_ip) in resolved_secondary {
+            let Ok(sec_sock) = UdpSocket::bind("0.0.0.0:0") else { continue };
+            let _ = win::tune_udp_socket_buffers(&sec_sock, 2 * 1024 * 1024);
+            let _ = win::disable_udp_connreset(&sec_sock);
+            let _ = sec_sock.set_read_timeout(None);
+            let sec_tunn = Tunn::new(
+                StaticSecret::from(sec_cfg.private_key),
+                PublicKey::from(sec_cfg.peer_public_key),
+                sec_cfg.preshared_key,
+                sec_cfg.persistent_keepalive,
+                rand_index(),
+                None,
+            );
+            let sec_mtu = if sec_cfg.mtu < 1420 {
+                pmtud::discover_local_path_mtu(sec_ep, sec_cfg.mtu, 1420)
+            } else {
+                sec_cfg.mtu
+            };
+            let sec_allowed = sec_cfg.clone();
+            let mut sec_router = Router::new(RouterConfig {
+                tunnel_ip: sec_tun_ip,
+                dns: None,
+                mtu: sec_mtu,
+                allows: Box::new(move |ip| sec_allowed.allows_v4(ip)),
+            })
+            .with_lan_bypass(opts.bypass_lan)
+            .with_per_app_dns(if opts.per_app_dns { sec_cfg.dns_ipv4() } else { None });
+            sec_router.set_dns_filter(opts.dns_filter_mode);
+            sec_router.set_bypass_domains(opts.bypass_domains.clone());
+            let idx = secondary_peers.len() + 1;
+            secondary_name_to_idx.insert(name.to_ascii_lowercase(), idx);
+            secondary_peers.push(Arc::new(SecondaryPeer {
+                name,
+                tunn: Mutex::new(sec_tunn),
+                router: Mutex::new(sec_router),
+                sock: sec_sock,
+                endpoint: sec_ep,
+                mtu: AtomicU16::new(sec_mtu),
+                awg: sec_cfg.awg,
+                tx_sched: Mutex::new(OutboundScheduler::default()),
+                tx_cv: Condvar::new(),
+            }));
+        }
+
+        let mut app_exit_indices = HashMap::new();
+        for (app_norm, prof_name) in &opts.app_exits {
+            if let Some(&idx) = secondary_name_to_idx.get(&prof_name.to_ascii_lowercase()) {
+                app_exit_indices.insert(app_norm.clone(), idx);
+            }
+        }
+
+        let initial_policy = LivePolicy::new(
+            opts.rules,
+            opts.split_mode,
+            opts.protect_child_processes,
+            &opts.voice_priority_apps,
+            app_exit_indices,
+        );
         let shared = Arc::new(Shared {
+            primary_name: opts.primary_name,
             tunn: Mutex::new(tunn),
             router: Mutex::new(router),
             sock,
             endpoint,
-            mtu: cfg.mtu as usize,
+            mtu: AtomicU16::new(effective_mtu),
+            awg: cfg.awg,
+            secondary_peers,
+            secondary_name_to_idx,
             inject,
             capture,
             flow_track,
@@ -406,6 +681,7 @@ impl Engine {
             pid_cache: HashMap::new(),
             last_app: None,
             last_voice: false,
+            last_exit_idx: 0,
         };
 
         let mut threads = Vec::new();
@@ -422,8 +698,35 @@ impl Engine {
         let s = shared.clone();
         threads.push(std::thread::Builder::new().name("timers".into()).spawn(move || timer_loop(s))?);
 
-        // Start the handshake now instead of on the first packet.
+        // Spawn dedicated TX/RX loops and initiate handshakes for every active secondary exit.
+        for (i, peer) in shared.secondary_peers.iter().enumerate() {
+            peer.send_awg_junk();
+            {
+                let mut out = vec![0u8; 256];
+                let mut t = peer.tunn.lock().unwrap();
+                if let TunnResult::WriteToNetwork(p) = t.format_handshake_initiation(&mut out, false) {
+                    peer.send_udp(p);
+                }
+            }
+            let s1 = shared.clone();
+            let p1 = peer.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("sec-tx-{i}"))
+                    .spawn(move || secondary_tx_loop(s1, p1))?,
+            );
+            let s2 = shared.clone();
+            let p2 = peer.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("sec-rx-{i}"))
+                    .spawn(move || secondary_rx_loop(s2, p2))?,
+            );
+        }
+
+        // Start the handshake now instead of on the first packet (emit AWG junk first if enabled).
         {
+            shared.send_awg_junk();
             let mut out = vec![0u8; 256];
             let mut t = shared.tunn.lock().unwrap();
             if let TunnResult::WriteToNetwork(p) = t.format_handshake_initiation(&mut out, false) {
@@ -452,7 +755,45 @@ impl Engine {
             last_error: self.shared.last_error.lock().unwrap().clone(),
             endpoint: Some(self.shared.endpoint),
             tunnel_ip: Some(r.cfg.tunnel_ip),
+            effective_mtu: self.shared.mtu.load(Ordering::Relaxed),
+            app_bytes: r.flows.app_byte_totals(),
         }
+    }
+
+    /// Return live multi-exit summaries for primary + all active secondary exits.
+    pub fn exit_summaries(&self) -> Vec<ExitSummary> {
+        let mut out = Vec::with_capacity(1 + self.shared.secondary_peers.len());
+        {
+            let (hs, _, rx, _, rtt_ms) = self.shared.tunn.lock().unwrap().stats();
+            let r = self.shared.router.lock().unwrap();
+            let active_apps: Vec<String> = r.flows.app_byte_totals().into_iter().map(|(n, _, _)| n).collect();
+            let protected = hs.is_some() && rx > 0;
+            out.push(ExitSummary {
+                name: self.shared.primary_name.clone(),
+                endpoint: self.shared.endpoint.to_string(),
+                tunnel_ip: r.cfg.tunnel_ip.to_string(),
+                active_apps,
+                rtt_ms,
+                protected,
+                blocked: hs.is_none(),
+            });
+        }
+        for peer in &self.shared.secondary_peers {
+            let (hs, _, rx, _, rtt_ms) = peer.tunn.lock().unwrap().stats();
+            let r = peer.router.lock().unwrap();
+            let active_apps: Vec<String> = r.flows.app_byte_totals().into_iter().map(|(n, _, _)| n).collect();
+            let protected = hs.is_some() && rx > 0;
+            out.push(ExitSummary {
+                name: peer.name.clone(),
+                endpoint: peer.endpoint.to_string(),
+                tunnel_ip: r.cfg.tunnel_ip.to_string(),
+                active_apps,
+                rtt_ms,
+                protected,
+                blocked: hs.is_none(),
+            });
+        }
+        out
     }
 
     pub fn receipts(&self) -> Vec<crate::receipts::DecisionReceipt> {
@@ -463,19 +804,101 @@ impl Engine {
     pub fn update_rules(&self, new_rules: AppRules) {
         let mut pol = self.shared.policy.lock().unwrap();
         pol.rules = Arc::new(new_rules);
-        self.shared.policy_gen.fetch_add(1, Ordering::Release);
+        let new_gen = self.shared.policy_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        drop(pol);
+        self.shared.router.lock().unwrap().on_policy_changed(new_gen);
+        for peer in &self.shared.secondary_peers {
+            peer.router.lock().unwrap().on_policy_changed(new_gen);
+        }
     }
 
-    /// Hot-swap rules, child-launcher lineage policy, and voice priority list with zero reconnect.
+    /// Hot-swap rules, split mode, lineage, voice priority, and per-app exits with zero reconnect.
     pub fn update_policy(
         &self,
         new_rules: AppRules,
         protect_child_processes: bool,
         voice_priority_apps: &[String],
     ) {
+        let cur_mode = self.shared.policy.lock().unwrap().split_mode;
+        let cur_exits = self.shared.policy.lock().unwrap().app_exit_indices.clone();
+        self.update_policy_full(new_rules, cur_mode, protect_child_processes, voice_priority_apps, cur_exits);
+    }
+
+    pub fn update_policy_with_exit_names(
+        &self,
+        new_rules: AppRules,
+        split_mode: SplitMode,
+        protect_child_processes: bool,
+        voice_priority_apps: &[String],
+        app_exits: &std::collections::BTreeMap<String, String>,
+    ) {
+        let mut indices = HashMap::new();
+        for (app_norm, prof_name) in app_exits {
+            if let Some(&idx) = self.shared.secondary_name_to_idx.get(&prof_name.to_ascii_lowercase()) {
+                indices.insert(app_norm.clone(), idx);
+            }
+        }
+        self.update_policy_full(new_rules, split_mode, protect_child_processes, voice_priority_apps, indices);
+    }
+
+    pub fn update_policy_full(
+        &self,
+        new_rules: AppRules,
+        split_mode: SplitMode,
+        protect_child_processes: bool,
+        voice_priority_apps: &[String],
+        app_exit_indices: HashMap<String, usize>,
+    ) {
         let mut pol = self.shared.policy.lock().unwrap();
-        *pol = LivePolicy::new(new_rules, protect_child_processes, voice_priority_apps);
-        self.shared.policy_gen.fetch_add(1, Ordering::Release);
+        *pol = LivePolicy::new(new_rules, split_mode, protect_child_processes, voice_priority_apps, app_exit_indices);
+        let new_gen = self.shared.policy_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        drop(pol);
+        let mut r = self.shared.router.lock().unwrap();
+        r.on_policy_changed(new_gen);
+        for app in voice_priority_apps {
+            r.flows.update_voice_for_app(app, true);
+        }
+        drop(r);
+        for peer in &self.shared.secondary_peers {
+            let mut sr = peer.router.lock().unwrap();
+            sr.on_policy_changed(new_gen);
+            for app in voice_priority_apps {
+                sr.flows.update_voice_for_app(app, true);
+            }
+        }
+    }
+
+    /// Hot-swap router options (LAN bypass, per-app DNS, DNS filter, domain bypass) with zero disconnect.
+    pub fn update_router_options(&self, bypass_lan: bool, per_app_dns: Option<Ipv4Addr>) {
+        let mut r = self.shared.router.lock().unwrap();
+        r.bypass_lan = bypass_lan;
+        r.per_app_dns = per_app_dns;
+        let new_gen = self.shared.policy_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        r.on_policy_changed(new_gen);
+        drop(r);
+        for peer in &self.shared.secondary_peers {
+            let mut sr = peer.router.lock().unwrap();
+            sr.bypass_lan = bypass_lan;
+            sr.on_policy_changed(new_gen);
+        }
+    }
+
+    pub fn update_filtering(&self, dns_filter_mode: DnsFilterMode, bypass_domains: Vec<String>) {
+        let mut r = self.shared.router.lock().unwrap();
+        r.set_dns_filter(dns_filter_mode);
+        r.set_bypass_domains(bypass_domains.clone());
+        drop(r);
+        for peer in &self.shared.secondary_peers {
+            let mut sr = peer.router.lock().unwrap();
+            sr.set_dns_filter(dns_filter_mode);
+            sr.set_bypass_domains(bypass_domains.clone());
+        }
+    }
+
+    pub fn has_all_secondary_exits(&self, needed_names: &HashSet<String>) -> bool {
+        needed_names
+            .iter()
+            .all(|n| self.shared.secondary_name_to_idx.contains_key(&n.to_ascii_lowercase()))
     }
 
     /// Return a lightweight handle that can temporarily steer our own PID's
@@ -497,16 +920,23 @@ impl Engine {
             self.shared.stop_cv.notify_all();
         }
         self.shared.tx_cv.notify_all();
+        for peer in &self.shared.secondary_peers {
+            peer.tx_cv.notify_all();
+        }
         self.shared.capture.shutdown();
         if let Some(ft) = &self.shared.flow_track {
             ft.shutdown();
         }
         // S6: wake blocking `rx_loop` UDP recv immediately via loopback poke.
-        if let Ok(local) = self.shared.sock.local_addr()
-            && let Ok(poker) = UdpSocket::bind("127.0.0.1:0")
-        {
-            let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, local.port()));
-            let _ = poker.send_to(&[0u8], dst);
+        if let Ok(poker) = UdpSocket::bind("127.0.0.1:0") {
+            if let Ok(local) = self.shared.sock.local_addr() {
+                let _ = poker.send_to(&[0u8], SocketAddr::from((Ipv4Addr::LOCALHOST, local.port())));
+            }
+            for peer in &self.shared.secondary_peers {
+                if let Ok(local) = peer.sock.local_addr() {
+                    let _ = poker.send_to(&[0u8], SocketAddr::from((Ipv4Addr::LOCALHOST, local.port())));
+                }
+            }
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -577,7 +1007,10 @@ fn capture_loop(s: Arc<Shared>, mut owners: OsOwners) {
     let mut addrs = [Address::default(); RECV_BATCH_MAX];
     let mut pass_buf = Vec::with_capacity(RECV_BATCH_BUF);
     let mut pass_addrs = Vec::with_capacity(RECV_BATCH_MAX);
-    let mut tunnel_items: Vec<(Vec<u8>, u32, TrafficClass)> = Vec::with_capacity(RECV_BATCH_MAX);
+    let mut tunnel_items: Vec<(Vec<u8>, u32, TrafficClass, usize)> = Vec::with_capacity(RECV_BATCH_MAX);
+    let mut local_reply_buf = Vec::with_capacity(4096);
+    let mut local_reply_addrs = Vec::with_capacity(16);
+    let has_secondary = !s.secondary_peers.is_empty();
 
     while !s.stop.load(Ordering::Relaxed) {
         let (bytes, count) = match s.capture.recv_ex(&mut batch_buf, &mut addrs) {
@@ -600,6 +1033,8 @@ fn capture_loop(s: Arc<Shared>, mut owners: OsOwners) {
         pass_buf.clear();
         pass_addrs.clear();
         tunnel_items.clear();
+        local_reply_buf.clear();
+        local_reply_addrs.clear();
 
         let now = Instant::now();
         {
@@ -607,17 +1042,52 @@ fn capture_loop(s: Arc<Shared>, mut owners: OsOwners) {
             for (i, &(start, end)) in slices.iter().enumerate() {
                 let addr = addrs[i];
                 let p = &mut batch_buf[start..end];
-                match router.outbound(p, addr.if_idx(), addr.sub_if_idx(), &mut owners, now) {
-                    Action::Pass => {
-                        pass_buf.extend_from_slice(p);
-                        pass_addrs.push(addr);
+                // Check if this packet belongs to an app pinned to a secondary multi-exit peer.
+                let mut routed_secondary = false;
+                if has_secondary
+                    && let Some(h4) = packet::parse_v4(p)
+                    && let Some((sp, dp)) = h4.ports
+                    && let Some(exit_idx) = owners.lookup_exit_v4(h4.proto, (h4.src, sp), (h4.dst, dp))
+                    && exit_idx > 0
+                    && let Some(sec_peer) = s.secondary_peers.get(exit_idx - 1)
+                {
+                    let mut sr = sec_peer.router.lock().unwrap();
+                    let dec = sr.outbound_with_meta(p, addr.if_idx(), addr.sub_if_idx(), &mut owners, now);
+                    for (rep, rif, rsub) in sr.drain_local_replies() {
+                        local_reply_buf.extend_from_slice(&rep);
+                        local_reply_addrs.push(Address::inbound(rif, rsub));
                     }
-                    Action::Drop => {}
-                    Action::Tunnel => {
-                        let cls = classify_packet(p, owners.last_is_voice());
-                        tunnel_items.push((p.to_vec(), addr.if_idx(), cls));
+                    match dec.action {
+                        Action::Pass => {
+                            pass_buf.extend_from_slice(p);
+                            pass_addrs.push(addr);
+                        }
+                        Action::Drop => {}
+                        Action::Tunnel => {
+                            let cls = classify_packet(p, dec.is_voice);
+                            tunnel_items.push((p.to_vec(), addr.if_idx(), cls, exit_idx));
+                        }
+                    }
+                    routed_secondary = true;
+                }
+                if !routed_secondary {
+                    let dec = router.outbound_with_meta(p, addr.if_idx(), addr.sub_if_idx(), &mut owners, now);
+                    match dec.action {
+                        Action::Pass => {
+                            pass_buf.extend_from_slice(p);
+                            pass_addrs.push(addr);
+                        }
+                        Action::Drop => {}
+                        Action::Tunnel => {
+                            let cls = classify_packet(p, dec.is_voice);
+                            tunnel_items.push((p.to_vec(), addr.if_idx(), cls, 0));
+                        }
                     }
                 }
+            }
+            for (rep, rif, rsub) in router.drain_local_replies() {
+                local_reply_buf.extend_from_slice(&rep);
+                local_reply_addrs.push(Address::inbound(rif, rsub));
             }
         }
 
@@ -628,16 +1098,38 @@ fn capture_loop(s: Arc<Shared>, mut owners: OsOwners) {
             s.error(format!("reinject: {e}"));
         }
 
-        // Enqueue tunnelled packets into the decoupled 2-tier voice priority scheduler.
+        // Inject instant local DNS NXDOMAIN ad-block replies back to apps (<0.1ms).
+        if !local_reply_addrs.is_empty() {
+            let _ = s.inject.send_ex(&local_reply_buf, &local_reply_addrs);
+        }
+
+        // Enqueue tunnelled packets into the decoupled 2-tier voice priority scheduler(s).
         if !tunnel_items.is_empty() {
             s.packets_tunnelled.fetch_add(tunnel_items.len() as u64, Ordering::Relaxed);
-            let mut sched = s.tx_sched.lock().unwrap();
-            for (pkt, if_idx, cls) in tunnel_items.drain(..) {
+            let mut woke_primary = false;
+            let mut woke_sec = [false; 6];
+            for (pkt, if_idx, cls, exit_idx) in tunnel_items.drain(..) {
                 let len = pkt.len();
-                sched.enqueue(cls, (pkt, if_idx), len, now);
+                if exit_idx == 0 {
+                    s.tx_sched.lock().unwrap().enqueue(cls, (pkt, if_idx), len, now);
+                    woke_primary = true;
+                } else if let Some(peer) = s.secondary_peers.get(exit_idx - 1) {
+                    peer.tx_sched.lock().unwrap().enqueue(cls, (pkt, if_idx), len, now);
+                    if exit_idx - 1 < woke_sec.len() {
+                        woke_sec[exit_idx - 1] = true;
+                    }
+                }
             }
-            drop(sched);
-            s.tx_cv.notify_one();
+            if woke_primary {
+                s.tx_cv.notify_one();
+            }
+            for (idx, woke) in woke_sec.iter().enumerate() {
+                if *woke
+                    && let Some(peer) = s.secondary_peers.get(idx)
+                {
+                    peer.tx_cv.notify_one();
+                }
+            }
         }
     }
 }
@@ -696,7 +1188,8 @@ fn tx_loop(s: Arc<Shared>) {
             }
         };
 
-        if packet::split_v4_into(&pkt, s.mtu, &mut scratch) {
+        let cur_mtu = s.mtu.load(Ordering::Relaxed) as usize;
+        if pkt.first().is_some_and(|&b| (b >> 4) == 4) && packet::split_v4_into(&pkt, cur_mtu, &mut scratch) {
             for &(start, end) in &scratch.ranges {
                 encrypt_and_send(&scratch.buf[start..end]);
             }
@@ -740,24 +1233,33 @@ fn rx_loop(s: Arc<Shared>) {
         inject_addrs.clear();
         let now = Instant::now();
 
+        let mut awg_rx_scratch = Vec::with_capacity(2048);
         let mut batch_count = 0usize;
         let mut process_one = |len_in: usize, from: SocketAddr, raw: &[u8]| -> bool {
             if from != s.endpoint {
                 return false;
             }
+            let wg_in = if let Some(awg) = s.awg {
+                let Some(decoded) = awg.transform_inbound(&raw[..len_in], &mut awg_rx_scratch) else {
+                    return false;
+                };
+                decoded
+            } else {
+                &raw[..len_in]
+            };
             let mut added = false;
             let mut first = true;
             loop {
                 enum Step {
                     SendNet(usize),
                     DeliverV4(usize),
-                    LogV6(usize),
+                    DeliverV6(usize),
                     Done,
                 }
                 let step = {
                     let mut t = s.tunn.lock().unwrap();
                     let res = if first {
-                        t.decapsulate(Some(from.ip()), &raw[..len_in], &mut out)
+                        t.decapsulate(Some(from.ip()), wg_in, &mut out)
                     } else {
                         t.decapsulate(None, &[], &mut out)
                     };
@@ -765,7 +1267,7 @@ fn rx_loop(s: Arc<Shared>) {
                     match res {
                         TunnResult::WriteToNetwork(d) => Step::SendNet(d.len()),
                         TunnResult::WriteToTunnelV4(p, _) => Step::DeliverV4(p.len()),
-                        TunnResult::WriteToTunnelV6(p, _) => Step::LogV6(p.len()),
+                        TunnResult::WriteToTunnelV6(p, _) => Step::DeliverV6(p.len()),
                         TunnResult::Done => Step::Done,
                         TunnResult::Err(e) => {
                             s.error(format!("decrypt: {e:?}"));
@@ -791,8 +1293,13 @@ fn rx_loop(s: Arc<Shared>) {
                         }
                         break;
                     }
-                    Step::LogV6(len) => {
-                        trace("IN  v6 (ignored)", &out[..len], 0);
+                    Step::DeliverV6(len) => {
+                        let target = s.router.lock().unwrap().inbound_v6(&mut out[..len], now);
+                        if let Some((if_idx, sub)) = target {
+                            inject_buf.extend_from_slice(&out[..len]);
+                            inject_addrs.push(Address::inbound(if_idx, sub));
+                            added = true;
+                        }
                         break;
                     }
                     Step::Done => break,
@@ -867,12 +1374,127 @@ fn timer_loop(s: Arc<Shared>) {
         }
 
         s.router.lock().unwrap().sweep_incremental(Instant::now(), SWEEP_BUDGET_PER_TICK);
+        for peer in &s.secondary_peers {
+            let wire_len = {
+                let mut t = peer.tunn.lock().unwrap();
+                match t.update_timers(&mut out) {
+                    TunnResult::WriteToNetwork(d) => Some(d.len()),
+                    _ => None,
+                }
+            };
+            if let Some(len) = wire_len {
+                peer.send_udp(&out[..len]);
+            }
+            peer.router.lock().unwrap().sweep_incremental(Instant::now(), SWEEP_BUDGET_PER_TICK);
+        }
         if last_trace_flush.elapsed() >= Duration::from_secs(10) {
             flush_trace();
             last_trace_flush = Instant::now();
         }
     }
     flush_trace();
+}
+
+/// TX crypto worker for a concurrent secondary WireGuard exit.
+fn secondary_tx_loop(s: Arc<Shared>, peer: Arc<SecondaryPeer>) {
+    win::raise_current_thread_priority();
+    let mut scratch = SplitScratch::default();
+    let mut out = vec![0u8; BUF + 32];
+    while !s.stop.load(Ordering::Relaxed) {
+        let item = {
+            let mut sched = peer.tx_sched.lock().unwrap();
+            loop {
+                if let Some(d) = sched.dequeue(Instant::now()) {
+                    break Some(d);
+                }
+                if s.stop.load(Ordering::Relaxed) {
+                    break None;
+                }
+                sched = peer.tx_cv.wait(sched).unwrap();
+            }
+        };
+        let Some(deq) = item else { break };
+        let (pkt, _) = deq.payload;
+        let mut encrypt_and_send = |piece: &[u8]| {
+            let wire_len = {
+                let mut t = peer.tunn.lock().unwrap();
+                match t.encapsulate(piece, &mut out) {
+                    TunnResult::WriteToNetwork(d) => Some(d.len()),
+                    _ => None,
+                }
+            };
+            if let Some(len) = wire_len {
+                peer.send_udp(&out[..len]);
+            }
+        };
+        let cur_mtu = peer.mtu.load(Ordering::Relaxed) as usize;
+        if pkt.first().is_some_and(|&b| (b >> 4) == 4) && packet::split_v4_into(&pkt, cur_mtu, &mut scratch) {
+            for &(start, end) in &scratch.ranges {
+                encrypt_and_send(&scratch.buf[start..end]);
+            }
+        } else {
+            encrypt_and_send(&pkt);
+        }
+    }
+}
+
+/// RX decrypt/reinject loop for a concurrent secondary WireGuard exit.
+fn secondary_rx_loop(s: Arc<Shared>, peer: Arc<SecondaryPeer>) {
+    win::raise_current_thread_priority();
+    let mut buf = vec![0u8; BUF];
+    let mut out = vec![0u8; BUF];
+    let mut awg_rx = Vec::with_capacity(2048);
+    while !s.stop.load(Ordering::Relaxed) {
+        let Ok((n, from)) = peer.sock.recv_from(&mut buf) else { continue };
+        if s.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if from != peer.endpoint {
+            continue;
+        }
+        let wg_in = if let Some(awg) = peer.awg {
+            let Some(dec) = awg.transform_inbound(&buf[..n], &mut awg_rx) else { continue };
+            dec
+        } else {
+            &buf[..n]
+        };
+        let now = Instant::now();
+        let mut first = true;
+        loop {
+            enum Step {
+                SendNet(usize),
+                DeliverV4(usize),
+                Done,
+            }
+            let step = {
+                let mut t = peer.tunn.lock().unwrap();
+                let res = if first {
+                    t.decapsulate(Some(from.ip()), wg_in, &mut out)
+                } else {
+                    t.decapsulate(None, &[], &mut out)
+                };
+                first = false;
+                match res {
+                    TunnResult::WriteToNetwork(d) => Step::SendNet(d.len()),
+                    TunnResult::WriteToTunnelV4(p, _) => Step::DeliverV4(p.len()),
+                    _ => Step::Done,
+                }
+            };
+            match step {
+                Step::SendNet(len) => {
+                    peer.send_udp(&out[..len]);
+                    continue;
+                }
+                Step::DeliverV4(len) => {
+                    if let Some((if_idx, sub)) = peer.router.lock().unwrap().inbound(&mut out[..len], now) {
+                        let _ = s.inject.send(&out[..len], &Address::inbound(if_idx, sub));
+                    }
+                    break;
+                }
+                Step::Done => break,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
