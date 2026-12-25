@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/splitvpn-core",
+    "crates/splitvpn-ctl",
     "crates/splitvpn-svc",
     "crates/splitvpn-tray",
     "crates/splitvpn-ui",

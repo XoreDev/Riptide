@@ -3736,6 +3736,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "splitvpn-ctl"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "splitvpn-core",
+]
+
+[[package]]
 name = "splitvpn-svc"
 version = "0.2.0"
 dependencies = [

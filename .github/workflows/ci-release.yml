@@ -78,7 +78,9 @@ jobs:
           Copy-Item target\release\splitvpn-svc.exe dist\unsigned\ -Force
           Copy-Item target\release\splitvpn-tray.exe dist\unsigned\ -Force
           Copy-Item target\release\splitvpn-ui.exe dist\unsigned\ -Force
+          Copy-Item target\release\splitvpn-ctl.exe dist\unsigned\ -Force
           Copy-Item THIRD_PARTY_NOTICES.md dist\unsigned\THIRD_PARTY_NOTICES.md -Force
+          Copy-Item LICENSE dist\unsigned\LICENSE -Force
 
       - name: Upload unsigned build artifact for isolated signing job
         id: upload-unsigned
